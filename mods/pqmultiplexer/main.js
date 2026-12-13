@@ -352,6 +352,15 @@ function wsOf(root, f) {
   return { root, name: f.name, path: f.path, branch: f.branch, main: !!f.main, ports: f.ports || null,
     base: f.base || null, task: f.task || null, stage: f.stage || null };
 }
+// context used: a bar with the percentage, green / yellow at 70% / red at 90%
+function ctxBar(t, s, w, id) {
+  const pct = Math.max(0, Math.min(100, s.ctx_pct || 0));
+  const col = pct >= 90 ? t.blocked : pct >= 70 ? t.working : t.done;
+  return h_flex().id(id).flex_none().gap(5).items_center()
+    .tooltip(`Context: ${Math.round((s.ctx_used || 0) / 1000)}k of ${Math.round((s.ctx_size || 0) / 1000)}k tokens (${Math.round(pct)}%)`)
+    .child(div().w(w).h(6).rounded(3).bg(t.raised).child(div().h_full().rounded(3).bg(col).w(Math.max(2, Math.round(w * pct / 100)))))
+    .child(div().text_size(11.5).font_medium().text_color(col).child(`${Math.round(pct)}%`));
+}
 const mainOf = (ws) => ({ root: ws.root, name: "main", path: ws.root, branch: ws.base, main: true });
 
 // ---------------------------------------------------------------- talking to agents
@@ -1399,8 +1408,7 @@ export default class PqMultiplexer extends View {
         .child(mark(t, a?.status !== "working" && x?.s?.asks ? "blocked" : a?.status))
         .child(div().max_w(260).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(x?.s?.title || p.name || p.title || p.terminal))
         .when(Boolean(x?.s?.model), (el) => el.child(div().text_size(11).text_color(t.dim).child(x.s.model.replace(/^Claude /, ""))))
-        .when(x?.s?.ctx_pct != null, (el) => el.child(div().text_size(11).tooltip(`Context: ${Math.round(x.s.ctx_used / 1000)}k of ${Math.round(x.s.ctx_size / 1000)}k tokens`)
-          .text_color(x.s.ctx_pct >= 90 ? t.blocked : x.s.ctx_pct >= 70 ? t.working : t.dim).child(`ctx ${Math.round(x.s.ctx_pct)}%`)))
+        .when(x?.s?.ctx_pct != null, (el) => el.child(ctxBar(t, x.s, 36, `cp-ctx-${p.pane}`)))
         .child(div().text_size(11.5).text_color(kindColor(t, k)).child(cacheText(k, r) + hit))
         .when(canClose, (el) => el.child(closeX(`cp-ax-${p.pane}`, p, "agent")));
     };
@@ -1437,9 +1445,16 @@ export default class PqMultiplexer extends View {
         : k === "cold" ? "The cache expired: the next prompt writes it again (full price for the whole context)."
         : "No API call yet.";
       const frac = k === "live" ? 1 : r != null && r > 0 ? r / s.ttl : 0;
-      summary = h_flex().id("cp-cache").flex_none().gap(7).items_center().tooltip(tip)
+      const ctx = s.ctx_pct != null ? h_flex().flex_none().gap(7).items_center()
+        .child(div().text_size(11.5).text_color(t.dim).child("Context"))
+        .child(ctxBar(t, s, 120, "cp-ctx-main"))
+        .child(div().text_size(11.5).text_color(t.muted).child(`${Math.round(s.ctx_used / 1000)}k / ${s.ctx_size >= 1e6 ? `${s.ctx_size / 1e6}M` : `${Math.round(s.ctx_size / 1000)}k`}`)) : null;
+      const cost = s.cost != null ? div().flex_none().text_size(11.5).text_color(t.working).tooltip("This session's cost so far").child(`$${s.cost.toFixed(2)}`) : null;
+      summary = h_flex().flex_none().gap(14).items_center()
+        .when(Boolean(ctx), (el) => el.child(ctx)).when(Boolean(cost), (el) => el.child(cost))
+        .child(h_flex().id("cp-cache").flex_none().gap(7).items_center().tooltip(tip)
         .child(div().w(44).h(4).rounded(2).bg(t.raised).child(div().h_full().rounded(2).bg(kindColor(t, k)).w(Math.round(44 * frac))))
-        .child(div().text_size(11.5).text_color(kindColor(t, k)).child(text));
+        .child(div().text_size(11.5).text_color(kindColor(t, k)).child(text)));
     }
 
     const seg = (id, label, n) => h_flex().id(`cp-view-${id}`).h(24).px(10).gap(5).items_center().rounded(6).cursor_pointer()

@@ -47,7 +47,7 @@ input=$(cat)
 if [ -n "$HC_TERMINAL_ID" ]; then     # inside Herdr: hand the data to PqMultiplexer
   SID=$(echo "$input" | jq -r '.session_id // empty')
   [ -n "$SID" ] && mkdir -p ~/.claude/pqmux-status && echo "$input" > ~/.claude/pqmux-status/$SID.json
-  # print a short line here (or nothing), then: exit 0
+  exit 0   # print nothing: the panel shows model, context, cost and usage
 fi
 ```
 
