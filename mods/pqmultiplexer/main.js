@@ -194,7 +194,8 @@ function tabProject(tabId, roots) {
 }
 // show a project everywhere: its space, else the space of a Claude working in it; else the
 // right side shows "nothing open" for it (sync handles that)
-// Prefers the Claude that is busiest in the project (working, asking, warm cache), wherever it runs.
+// Prefers the Claude that is busiest in the project (working, asking, warm cache), wherever it runs;
+// with none, shows the project's Overview.
 function selectProject(root) {
   setShared("pqmux.project", root);
   const roots = shared("pqmux.roots") || [root];
@@ -203,12 +204,16 @@ function selectProject(root) {
     + (l.s?.last_api && now - l.s.last_api < (l.s.ttl || 300) ? 1 : 0);
   const x = liveSessions().filter((l) => projectOf(l.cwd, roots) === root).sort((a, b) => score(b) - score(a))[0];
   const space = spaceFor(root);
-  if (space && (!x || score(x) === 0 || x.a.space === space.id)) { run("space.select", { id: space.id }); return; }
-  if (x) {
-    if (x.a.space) run("space.select", { id: x.a.space });
-    if (x.a.tab) run("tab.select", { id: x.a.tab });
-    run("agent.focus", { terminal: x.a.address });
-  }
+  const busy = x && score(x) > 0;
+  // nobody active in the project: open its Overview (the agent view would show an idle or empty pane)
+  const overview = () => { setShared("pqmux.view", "overview"); run("layout.select", { stack: "view", child: "overview" }); };
+  if (!busy) { if (space) run("space.select", { id: space.id }); overview(); return; }
+  // someone is busy: show that agent
+  if (x.a.space) run("space.select", { id: x.a.space });
+  if (x.a.tab) run("tab.select", { id: x.a.tab });
+  run("agent.focus", { terminal: x.a.address });
+  setShared("pqmux.view", "agent");
+  run("layout.select", { stack: "view", child: "agent" });
 }
 
 function sessionsNow() {
