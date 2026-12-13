@@ -1,0 +1,1452 @@
+// PqMultiplexer: Projects | Features | Sessions (Terminal / Changes / Files) for Claude Code.
+//   project = a git repo under ~/Dev            -> one space (named after the repo)
+//   workstream = a worktree + branch (main = repo) -> one tab in that space, named after it
+//   session = a Claude Code terminal            -> a pane in that tab (right side)
+// props.panel: "brand" | "spacer" | "projects" | "features" | "sessions" | "overview" | "empty-*"
+// Data: pqmultiplexer.py (beside this file). The projects copy polls Claude sessions and shares
+// them as shared("pqmux.sessions"); the other panels read that.
+import { View, div, svg, image } from "gpui-kit";
+import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
+import { agents, checking, closeOverlay, exec, focused, home, layout, nextCommand, notify, openOverlay, panes, props, run, setBadge, setShared, shared, spaces, theme, window } from "herdr";
+
+// Homebrew's Python when present (Finder-launched apps don't get the shell's PATH), else macOS's
+let PY = "/opt/homebrew/bin/python3";
+const helper = () => `${home()}/.config/herdr-app/mods/pqmultiplexer/pqmultiplexer.py`;
+// Agents start with ~/.local/bin/sclaude (a sandbox wrapper) when it exists, else plain `claude`
+let AGENT = null;
+const claudeArgv = () => AGENT || [`${home()}/.local/bin/sclaude`];
+async function detectTools() {
+  const ok = async (p) => { try { return (await exec("/bin/test", ["-x", p])).code === 0; } catch (e) { return false; } };
+  if (!(await ok(PY))) PY = "/usr/bin/python3";
+  AGENT = (await ok(`${home()}/.local/bin/sclaude`)) ? [`${home()}/.local/bin/sclaude`] : ["claude"];
+}
+const HC = () => `${home()}/.local/bin/herdr-core`;
+const HIST = () => `${home()}/.local/bin/pqmux-history`;
+const sq = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;   // shell single-quote
+
+async function call(...args) {
+  try {
+    const r = await exec(PY, [helper(), ...args], { timeout: 60000 });
+    return JSON.parse(r.stdout || "null");
+  } catch (e) {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- model helpers
+const within = (p, base) => !!p && !!base && (p === base || p.startsWith(base + "/"));
+const base = (p) => (p || "").split("/").filter(Boolean).pop() || p;
+
+function projectOf(path, roots) {
+  // a worktree at <root>.worktrees/<name> belongs to <root>
+  let best = null;
+  for (const r of roots) {
+    if ((within(path, r) || within(path, r + ".worktrees")) && (!best || r.length > best.length)) best = r;
+  }
+  return best;
+}
+
+function spaceFor(root) {
+  const name = base(root);
+  const cands = spaces().filter((s) => s.machine == null && (within(s.folder, root) || within(s.folder, root + ".worktrees")));
+  return cands.find((s) => s.name === name) || cands[0] || null;
+}
+
+function featureOf(cwd, feats) {
+  let best = null;
+  for (const f of feats) if (within(cwd, f.path) && (!best || f.path.length > best.path.length)) best = f;
+  return best;
+}
+
+function tabsFor(space, feat, feats) {
+  if (!space) return [];
+  const byName = space.tabs.filter((t) => t.name === feat.name);
+  if (byName.length) return byName;
+  const names = new Set(feats.map((f) => f.name));
+  return space.tabs.filter((t) => !names.has(t.name) &&
+    panes().some((p) => p.tab === t.id && p.terminal && featureOf(p.cwd, feats) === feat));
+}
+
+// ---------------------------------------------------------------- cache view
+function cacheKind(s, now, status) {
+  if (status === "working") return ["live", null];
+  if (!s || !s.last_api) return ["new", null];
+  const rem = s.last_api + s.ttl - now;
+  if (rem <= 0) return ["cold", rem];
+  return [rem <= (s.ttl >= 3600 ? 300 : 60) ? "warning" : "warm", rem];
+}
+
+function dur(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  if (sec >= 600) {
+    const m = Math.floor(sec / 60);
+    return m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}` : `${m}m`;
+  }
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
+
+function cacheText(kind, rem) {
+  if (kind === "live") return "live";
+  if (kind === "new") return "new";
+  if (kind === "cold") return "cold";
+  return dur(rem);
+}
+
+// the longer form for rows with room: what the cache does and until when
+function cacheLong(kind, rem, s, now) {
+  if (kind === "live") return "working · cache refreshing";
+  if (kind === "new") return "no cache yet";
+  if (kind === "cold") return s?.last_api ? `cache expired ${ago(s.last_api + s.ttl, now)} ago` : "cache expired";
+  const until = s?.last_api ? new Date((s.last_api + s.ttl) * 1000).toTimeString().slice(0, 5) : "";
+  return `cache ${dur(rem)}${until ? ` · until ${until}` : ""}`;
+}
+// the group's most urgent session (for its texts)
+function groupPick(list, now) {
+  let best = null, bestKey = Infinity;
+  for (const x of list) {
+    const [k, r] = cacheKind(x.s, now, x.status);
+    const key = k === "live" ? -1 : k === "warning" || k === "warm" ? r : k === "cold" ? 1e9 : 2e9;
+    if (key < bestKey) { best = x; bestKey = key; }
+  }
+  return best;
+}
+
+function kindColor(t, kind) {
+  return { live: t.working, warm: t.accent, warning: t.blocked, cold: t.dim, new: t.dim }[kind] || t.dim;
+}
+
+function ago(ts, now) {
+  if (!ts) return "";
+  const d = now - ts;
+  if (d < 3600) return `${Math.max(1, Math.floor(d / 60))}m`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h`;
+  return `${Math.floor(d / 86400)}d`;
+}
+
+// the group's most urgent cache: live, else the soonest-expiring warm one
+function groupCache(list, now) {
+  let pick = null;
+  for (const { s, status } of list) {
+    const [k, rem] = cacheKind(s, now, status);
+    if (k === "live") return ["live", null];
+    if ((k === "warm" || k === "warning") && (!pick || rem < pick[1])) pick = [k, rem];
+  }
+  if (pick) return pick;
+  if (!list.length) return [null, null];
+  // cold only if some session really had a cache; a session with no API call yet is "new"
+  return list.some(({ s }) => s && s.last_api) ? ["cold", null] : ["new", null];
+}
+
+const RANK = { blocked: 0, done: 1, working: 2, idle: 3 };
+function worst(statuses) {
+  return statuses.filter(Boolean).sort((a, b) => RANK[a] - RANK[b])[0] || null;
+}
+
+function mark(t, status) {
+  const slot = h_flex().w(14).flex_none().items_center().justify_center();
+  if (status === "working") return slot.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900));
+  if (status === "blocked") return slot.child(div().text_size(11).font_semibold().text_color(t.blocked).child("!"));
+  const dot = div().size(7).rounded_full();
+  if (status === "done") return slot.child(dot.bg(t.done));
+  if (status === "idle") return slot.child(dot.border(1.5).border_color(t.idle ?? t.dim));
+  return slot;
+}
+
+// which child the right-hand stack shows (layout() includes the person's clicks)
+function activeView() {
+  const find = (n) => {
+    if (!n || typeof n !== "object") return null;
+    if (n.id === "view") return n;
+    for (const c of n.children || []) { const r = find(c); if (r) return r; }
+    return null;
+  };
+  return find(layout())?.active || "terminal";
+}
+
+// VS Code on the shown workstream: the git top level of the focused terminal's folder
+function openVSCode(cx) {
+  const f = focused();
+  const space = spaces().find((s) => s.active);
+  const cwd = f?.cwd || space?.folder || home();
+  cx.spawn(async () => {
+    let dir = cwd;
+    try {
+      const r = await exec("git", ["-C", cwd, "rev-parse", "--show-toplevel"]);
+      if (r.code === 0 && r.stdout.trim()) dir = r.stdout.trim();
+    } catch (e) {}
+    try {
+      const r = await exec("open", ["-a", "Visual Studio Code", dir]);
+      if (r.code !== 0) notify({ title: "VS Code didn't open", body: r.stderr.trim(), level: "error" });
+    } catch (e) {
+      notify({ title: "VS Code didn't open", body: String(e), level: "error" });
+    }
+  });
+}
+
+// which project a tab belongs to: its panes' folders, or its Claude sessions' working folders
+function tabProject(tabId, roots) {
+  for (const x of liveSessions()) if (x.a.tab === tabId) { const r = projectOf(x.cwd, roots); if (r) return r; }
+  for (const p of panes()) if (p.tab === tabId && p.cwd) { const r = projectOf(p.cwd, roots); if (r) return r; }
+  return null;
+}
+// show a project everywhere: its space, else the space of a Claude working in it; else the
+// right side shows "nothing open" for it (sync handles that)
+function selectProject(root) {
+  setShared("pqmux.project", root);
+  const space = spaceFor(root);
+  if (space) { run("space.select", { id: space.id }); return; }
+  const roots = shared("pqmux.roots") || [root];
+  const x = liveSessions().find((l) => projectOf(l.cwd, roots) === root);
+  if (x) {
+    if (x.a.space) run("space.select", { id: x.a.space });
+    if (x.a.tab) run("tab.select", { id: x.a.tab });
+    run("agent.focus", { terminal: x.a.address });
+  }
+}
+
+function sessionsNow() {
+  return shared("pqmux.sessions") || {};
+}
+
+// Claude terminals with their pane, agent status and cache info
+function liveSessions() {
+  const info = sessionsNow();
+  const ps = panes();
+  return agents().filter((a) => (a.app || "").startsWith("claude")).map((a) => {
+    const p = ps.find((x) => x.pane === a.pane);
+    // where Claude works now (from its transcript) when that is inside a project; else where it runs
+    const roots = shared("pqmux.roots") || [];
+    const work = (info[a.address]?.work_cwds || []).find((c) => projectOf(c, roots));
+    const cwd = work || p?.cwd || info[a.address]?.cwd;
+    return { a, pane: p, s: info[a.address], status: a.status, cwd };
+  });
+}
+
+
+// ---------------------------------------------------------------- agent / terminal tabs
+// A workstream (app tab) holds panes. Agent panes show in the "agent" block (one at a time,
+// chosen with agent.focus); shell panes show in the "terminal" block (its content is set to
+// the chosen terminal with layout.set). The strip draws the tabs for both.
+function shownTab() {
+  const sp = spaces().find((s) => s.active);
+  return sp?.tabs.find((x) => x.active) || null;
+}
+function tabPanes(tabId) {
+  const like = new Set(shared("pqmux.agentlike") || []);
+  const ag = new Set(agents().map((a) => a.pane));
+  const ps = panes().filter((p) => p.tab === tabId && p.terminal);
+  const isAgent = (p) => ag.has(p.pane) || like.has(p.pane);
+  return { all: ps, agents: ps.filter(isAgent), shells: ps.filter((p) => !isAgent(p)) };
+}
+function findNode(n, id) {
+  if (!n || typeof n !== "object") return null;
+  if (n.id === id) return n;
+  for (const c of n.children || []) { const r = findNode(c, id); if (r) return r; }
+  return null;
+}
+function terminalBlock() {
+  return findNode(layout(), "terminal")?.content?.terminal || null;
+}
+function setTerminalBlock(addr) {
+  const tree = JSON.parse(JSON.stringify(layout()));
+  let node = findNode(tree, "terminal");
+  if (!node) {   // the layout lost its terminal block (it held a terminal that ended): put one back
+    const stack = findNode(tree, "view");
+    if (!stack) return;
+    node = { id: "terminal", type: "block", content: { terminal: addr } };
+    stack.children.splice(2, 0, node);
+  } else if (node.content?.terminal === addr) return;
+  node.content = { terminal: addr };
+  run("layout.set", { layout: tree });
+}
+function wantedView() {
+  return shared("pqmux.view") || "agent";
+}
+// the stack child that shows a view, given what the workstream has
+function childFor(view, tp) {
+  if (view === "agent") return tp.agents.length ? "agent" : "noagent";
+  if (view === "terminal") return tp.shells.length && findNode(layout(), "terminal") ? "terminal" : "noterm";
+  return view;
+}
+function showView(view) {
+  setShared("pqmux.view", view);
+  const tab = shownTab();
+  const tp = tab ? tabPanes(tab.id) : { all: [], agents: [], shells: [] };
+  const child = childFor(view, tp);
+  run("layout.select", { stack: "view", child });
+  if (child === "terminal") { const a = terminalBlock(); if (a) run("pane.focus", { terminal: a }); }
+  if (child === "agent") { const a = focused()?.agent || tp.agents[0]?.terminal; if (a) run("agent.focus", { terminal: a }); }
+}
+function pickShell(tabId, addr) {
+  setShared("pqmux.term", { ...(shared("pqmux.term") || {}), [tabId]: addr });
+  setTerminalBlock(addr);
+}
+// a new agent or shell in the shown workstream; the strip selects it once it appears
+// sclaude refuses these folders (see ~/.local/bin/sclaude); an agent needs a project
+function agentFolderOk(cwd) {
+  const h = home();
+  return !!cwd && ![h, "/", `${h}/Dev`, "/Users"].includes(cwd.replace(/\/+$/, "") || "/");
+}
+function newPane(kind) {
+  const tab = shownTab();
+  if (!tab) return;
+  const tp = tabPanes(tab.id);
+  const last = tp.all[tp.all.length - 1];
+  if (!last) return;
+  if (kind === "agent" && !agentFolderOk(last.cwd)) {
+    notify({ title: "No agent here", body: `${last.cwd || "This folder"} is not a project. Pick a project or workstream on the left first.`, level: "warning" });
+    return;
+  }
+  setShared("pqmux.pending", { kind, tab: tab.id, known: tp.all.map((p) => p.pane), at: Date.now() });
+  setShared("pqmux.view", kind);
+  if (kind === "agent") run("pane.split", { direction: "down", pane: last.pane, argv: claudeArgv() });
+  else run("pane.split", { direction: "down", pane: last.pane });
+}
+// the app tab of a workstream: one named after it, else one whose panes work inside its folder
+function wsTab(ws) {
+  const space = spaceFor(ws.root);
+  if (!space) return [null, null];
+  const tab = space.tabs.find((t) => t.name === ws.name)
+    || space.tabs.find((t) => panes().some((p) => p.tab === t.id && p.cwd && within(p.cwd, ws.path)));
+  return [space, tab || null];
+}
+// a linked worktree's own ports and Compose name (sclaude sets the same for agents)
+function wsEnv(ws) {
+  if (!ws || ws.main || !ws.ports) return "";
+  const name = `${base(ws.root)}-${base(ws.path)}`.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+  return `export PQMUX_PORT_BASE=${ws.ports} PORT=${ws.ports} COMPOSE_PROJECT_NAME=${name}; `;
+}
+function termArgv(ws, cmd) {
+  const env = wsEnv(ws);
+  if (cmd) return ["/bin/zsh", "-lc", env + cmd];
+  return env ? ["/bin/zsh", "-lc", env + 'exec "${SHELL:-/bin/zsh}" -l'] : undefined;
+}
+// start something in a workstream: kind "agent" (Claude, optionally with a first message), or
+// "terminal" with an optional command
+function launchIn(ws, kind, cmd, prompt) {
+  if (kind === "agent" && !agentFolderOk(ws.path)) {
+    notify({ title: "No agent here", body: `${ws.path} is not a project folder.`, level: "warning" });
+    return;
+  }
+  const argv = kind === "agent" ? [...claudeArgv(), ...(prompt ? [prompt] : [])] : termArgv(ws, cmd);
+  const [space, tab] = wsTab(ws);
+  setShared("pqmux.view", kind);
+  if (tab) {
+    run("space.select", { id: space.id });
+    run("tab.select", { id: tab.id });
+    const ps = panes().filter((p) => p.tab === tab.id && p.terminal);
+    const last = ps[ps.length - 1];
+    setShared("pqmux.pending", { kind, tab: tab.id, known: ps.map((p) => p.pane), at: Date.now() });
+    run("pane.split", { direction: "down", pane: last?.pane, ...(argv ? { argv } : {}) });
+  } else if (space) {
+    run("space.select", { id: space.id });
+    run("tab.new", { name: ws.name, space: space.id, folder: ws.path, ...(argv ? { argv } : {}) });
+  } else {
+    run("space.new", { name: base(ws.root), folder: ws.path, tab: ws.name, ...(argv ? { argv } : {}) });
+  }
+}
+function wsOf(root, f) {
+  return { root, name: f.name, path: f.path, branch: f.branch, main: !!f.main, ports: f.ports || null,
+    base: f.base || null, task: f.task || null, stage: f.stage || null };
+}
+const mainOf = (ws) => ({ root: ws.root, name: "main", path: ws.root, branch: ws.base, main: true });
+
+// ---------------------------------------------------------------- talking to agents
+// a live Claude working in this workstream: the focused one, else an idle one, else any
+function wsAgent(ws) {
+  const xs = liveSessions().filter((x) => within(x.cwd, ws.path));
+  return xs.find((x) => x.a.focused) || xs.find((x) => x.status !== "working") || xs[0] || null;
+}
+function jumpTo(x) {
+  if (x.a.space) run("space.select", { id: x.a.space });
+  if (x.a.tab) run("tab.select", { id: x.a.tab });
+  setShared("pqmux.view", "agent");
+  run("layout.select", { stack: "view", child: "agent" });
+  run("agent.focus", { terminal: x.a.address });
+}
+// type a message into the workstream's agent (hc send); none running: start one with it
+async function sendToAgent(ws, text, startIfNone = true) {
+  const x = wsAgent(ws);
+  if (!x) {
+    if (startIfNone) { launchIn(ws, "agent", null, text); return true; }
+    notify({ title: "No agent in this workstream", body: "Start one first.", level: "warning" });
+    return false;
+  }
+  try {
+    const r = await exec(HC(), ["send", x.a.address, text], { timeout: 30000 });
+    if (r.code !== 0) { notify({ title: "Not sent", body: (r.stderr || r.stdout).trim().slice(0, 300), level: "error" }); return false; }
+  } catch (e) {
+    notify({ title: "Not sent", body: String(e), level: "error" });
+    return false;
+  }
+  jumpTo(x);
+  return true;
+}
+
+// ---------------------------------------------------------------- attention queue
+// live agents that need the person, most urgent first: permission prompts, questions, finished
+// turns, then idle agents whose prompt cache is about to expire
+function attention(now) {
+  const list = [];
+  for (const x of liveSessions()) {
+    const [k, rem] = cacheKind(x.s, now, x.status);
+    let why = null, rank = 9;
+    if (x.status === "blocked") { why = "needs your permission"; rank = 0; }
+    else if (x.status !== "working" && x.s?.asks) { why = "asks you a question"; rank = 1; }
+    else if (x.status === "done") { why = "finished"; rank = 2; }
+    else if (x.status !== "working" && k === "warning") { why = `cache expires in ${dur(rem)}`; rank = 3; }
+    if (why) list.push({ x, why, rank, at: x.s?.last_api || 0 });
+  }
+  return list.sort((a, b) => a.rank - b.rank || a.at - b.at);
+}
+
+// ---------------------------------------------------------------- workstream lifecycle
+const reviewPrompt = (ws) => `Review the work on branch ${ws.branch} against ${ws.base || "main"}: run git diff $(git merge-base ${ws.base || "main"} HEAD) and include uncommitted changes. ${ws.task ? `The task was: "${ws.task}". ` : ""}Look for bugs, missing or weak tests, risky changes, and scope creep beyond the task. Report findings ranked by severity with file:line and a suggested fix. Do not edit files.`;
+function askReviewer(ws) { launchIn(ws, "agent", null, reviewPrompt(ws)); }
+function mergeWs(ws) {
+  const b = sq(ws.branch), into = ws.base || "main";
+  launchIn(mainOf(ws), "terminal", `git switch ${sq(into)} && git merge --no-edit ${b} && echo && echo "Merged ${ws.branch} into ${into}. Push when ready: git push"`);
+}
+function prWs(ws) {
+  launchIn(ws, "terminal", `git push -u origin ${sq(ws.branch)} && gh pr create --fill --base ${sq(ws.base || "main")} --head ${sq(ws.branch)}`);
+}
+async function finishWs(ws) {
+  const rm = await call("remove-feature", ws.root, ws.path);
+  if (!rm || rm.error) { notify({ title: `Can't remove ${ws.name}`, body: rm?.error || "no answer", level: "warning" }); return; }
+  const del = await call("delete-branch", ws.root, ws.branch);
+  notify(del && !del.error ? { title: `Finished ${ws.name}`, body: `worktree removed, branch ${ws.branch} deleted (it was merged)`, level: "success" }
+    : { title: `Worktree removed, branch kept`, body: del?.error || "", level: "warning" });
+}
+
+function closePane(p) {
+  run("pane.close", { pane: p.pane });
+}
+
+
+// ---------------------------------------------------------------- right-click menus
+// One menu mod for everything: the layout's terminal_menu (props {tab:"pane", target}) and the
+// panels' rows (props {menu: "project" | "workstream" | "agent" | "terminal", ...}).
+// An item: {label, icon, run: () => void} | {title} | {sep: true}.
+const ICON = (n) => `mods/workspace-chrome/${n}.svg`;
+async function copyText(text) {
+  try { await exec("/bin/sh", ["-c", 'printf %s "$1" | pbcopy', "_", text]); notify({ title: "Copied", body: text.slice(0, 120), level: "success", timeout: 2500 }); } catch (e) {}
+}
+function openIn(app, path) {
+  exec("open", app ? ["-a", app, path] : [path]).catch(() => {});
+}
+async function openLog(cwd, id) {
+  try {
+    const r = await exec(PY, [`${home()}/.local/bin/pqmux-history`, "--root", cwd, "path"], { timeout: 60000 });
+    const dir = r.stdout.trim().replace(/sessions\.json$/, "sessions");
+    openIn("Visual Studio Code", `${dir}/${id}.md`);
+  } catch (e) {}
+}
+function openMenu(p, n) {
+  const items = menuItems(p);
+  const h = items.reduce((a, it) => a + (it.sep ? 9 : it.title ? 24 : 30), 12);
+  openOverlay({ mod: "pqmultiplexer", kind: "popup", props: p, width: 270, height: Math.min(620, items.length ? h : 14 + n * 31) });
+}
+// rows open menus on right-click; returns the element so it chains
+function withMenu(el, p, n) {
+  return el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu(p, n || 12); });
+}
+
+function wsItems(ws) {
+  if (!ws) return [];
+  return [
+    { title: `Workstream · ${ws.name}` },
+    { label: "Overview", icon: "layers", run: () => { setShared("pqmux.ws", ws); showView("overview"); } },
+    { label: "New Claude agent", icon: "plus", run: () => launchIn(ws, "agent") },
+    { label: "New terminal", icon: "terminal", run: () => launchIn(ws, "terminal") },
+    { label: "Open in VS Code", icon: "file-text", run: () => openIn("Visual Studio Code", ws.path) },
+    { label: "Reveal in Finder", icon: "folder", run: () => openIn(null, ws.path) },
+    { label: "Copy path", icon: "files", run: () => copyText(ws.path) },
+    ...(ws.branch ? [{ label: `Copy branch (${ws.branch})`, icon: "git-branch", run: () => copyText(ws.branch) }] : []),
+    ...(!ws.main && ws.branch ? [
+      { sep: true },
+      { label: "Review changes", icon: "git-compare", run: () => { setShared("pqmux.ws", ws); showView("review"); } },
+      { label: "Ask an agent to review", icon: "search", run: () => askReviewer(ws) },
+      { label: `Merge into ${ws.base || "main"}`, icon: "git-branch", run: () => mergeWs(ws) },
+      { label: "Push and open a PR", icon: "git-compare", run: () => prWs(ws) },
+      { label: "Ask agent for a handoff note", icon: "file-text", run: () => sendToAgent(ws, "/handoff", false) },
+    ] : []),
+  ];
+}
+function terminalItems(addr, paneId) {
+  const mp = panes().find((p) => p.terminal === addr) || panes().find((p) => p.pane === paneId);
+  const ag = agents().find((a) => a.address === addr);
+  const info = sessionsNow()[addr];
+  const roots = shared("pqmux.roots") || [];
+  const cwd = (info?.work_cwds || []).find((c) => projectOf(c, roots)) || mp?.cwd || info?.cwd;
+  const siblings = mp ? panes().filter((p) => p.tab === mp.tab && p.terminal).length : 0;
+  const what = ag ? "agent" : "terminal";
+  const ws = shared("pqmux.ws");
+  const wsHere = ws && cwd && within(cwd, ws.path) ? ws : null;
+  return [
+    { title: ag ? `Agent · ${info?.title || mp?.title || addr}` : `Terminal · ${base(mp?.cwd) || mp?.title || addr}` },
+    { label: "Copy", icon: "files", run: () => run("terminal.copy", {}) },
+    { label: "Paste", icon: "file-text", run: () => run("terminal.paste", {}) },
+    { label: "Select all", icon: "square", run: () => run("terminal.select_all", { terminal: addr }) },
+    { label: "Find…", icon: "search", run: () => run("terminal.search", {}) },
+    ...(mp ? [{ label: "Rename", icon: "square-pen", run: () => run("pane.rename", { pane: mp.pane }) }] : []),
+    ...(ag && info?.id ? [
+      { label: "Copy session id", icon: "clock", run: () => copyText(info.id) },
+      { label: "Open conversation log", icon: "file-text", run: () => openLog(cwd || home(), info.id) },
+    ] : []),
+    ...(cwd ? [{ label: "Copy folder path", icon: "folder", run: () => copyText(cwd) }] : []),
+    { label: "Send right-clicks to the program", icon: "monitor", run: () => run("terminal.right_click", { terminal: addr, to: "program" }) },
+    ...(mp && siblings > 1 ? [{ label: `Close this ${what}`, icon: "x", danger: true, run: () => run("pane.close", { pane: mp.pane }) }] : []),
+    ...(wsHere ? [{ sep: true }, ...wsItems(wsHere)] : []),
+  ];
+}
+function projectItems(root) {
+  const space = spaceFor(root);
+  const main = { root, name: "main", path: root, branch: null, main: true };
+  return [
+    { title: `Project · ${base(root)}` },
+    { label: "Show", icon: "layers", run: () => selectProject(root) },
+    { label: "Start Claude in main", icon: "plus", run: () => { setShared("pqmux.project", root); launchIn(main, "agent"); } },
+    { label: "Open terminal in main", icon: "terminal", run: () => { setShared("pqmux.project", root); launchIn(main, "terminal"); } },
+    { label: "Overview of main", icon: "file-text", run: () => { selectProject(root); setShared("pqmux.ws", main); showView("overview"); } },
+    { label: "Open in VS Code", icon: "file-text", run: () => openIn("Visual Studio Code", root) },
+    { label: "Reveal in Finder", icon: "folder", run: () => openIn(null, root) },
+    { label: "Copy path", icon: "files", run: () => copyText(root) },
+    ...(space ? [{ sep: true }, { label: "Close its space (ends its terminals)", icon: "x", danger: true, run: () => run("space.close", { id: space.id }) }] : []),
+  ];
+}
+function menuItems(p) {
+  if (p?.tab === "pane") return terminalItems(p.target?.terminal, p.target?.pane);
+  if (p?.menu === "project") return projectItems(p.root);
+  if (p?.menu === "workstream") {
+    const items = wsItems(p.ws);
+    if (!p.ws.main && p.ws.stage === "merged") items.push({ sep: true }, { label: "Finish: remove worktree, delete branch", icon: "archive", danger: true, run: () => finishWs(p.ws) });
+    if (!p.ws.main) items.push({ sep: true }, { label: "Remove worktree (branch kept)", icon: "archive", danger: true, run: async () => {
+      try {
+        const r = await exec(PY, [helper(), "remove-feature", p.ws.root, p.ws.path], { timeout: 60000 });
+        const o = JSON.parse(r.stdout || "{}");
+        notify(o.error ? { title: "Not removed", body: o.error, level: "error" } : { title: "Worktree removed", body: p.ws.name, level: "success" });
+      } catch (e) {}
+    } });
+    return items;
+  }
+  if (p?.menu === "agent" || p?.menu === "terminal") return terminalItems(p.terminal, p.pane);
+  return [];
+}
+
+// ---------------------------------------------------------------- the view
+export default class PqMultiplexer extends View {
+  init(_props, cx) {
+    this.panel = props()?.overlay && !props()?.panel ? "menu" : props()?.panel || "projects";
+    if (this.panel === "menu") { this.at = -1; this.handle = cx.focus_handle(); this.handle.focus(); return; }
+    this.projects = [];
+    this.features = {};      // root -> [feature]
+    this.history = {};       // root -> [past session] from pqmux-history
+    this.historyAt = {};     // root -> when loaded (ms)
+    this.historyOpen = false;
+    this.ov = {};            // path -> overview (readme, scripts)
+    this.ovAt = {};
+    this.loading = {};
+    this.adding = false;     // new-feature input open
+    this.busy = false;
+    this.now = Date.now() / 1000;
+    if (checking()) return;
+    cx.spawn(async () => { await detectTools(); });
+    if (this.panel === "projects") {
+      this.refreshProjects(cx);
+      cx.timer.every(30000, (cx) => this.refreshProjects(cx));
+      this.pollSessions(cx);
+      cx.timer.every(3000, (cx) => { if (window()?.visible !== false) this.pollSessions(cx); });
+      this.nudged = {};
+      cx.timer.every(1000, () => this.watchAttention());
+      // keys: cmd-j (keys.json "pqmultiplexer.next") jumps to the agent that needs you most
+      cx.spawn(async () => {
+        for (;;) {
+          const c = await nextCommand();
+          if (c === "next") { const top = attention(Date.now() / 1000)[0]; if (top) jumpTo(top.x); else notify({ title: "Nobody needs you", body: "No agent is waiting.", timeout: 2500 }); }
+        }
+      });
+    }
+    if (this.panel === "review") {
+      this.rv = {};            // path -> {data, at}
+      this.diffs = {};         // path|file -> diff text
+      this.comments = {};      // path -> [{file, line, code, text}]
+      cx.timer.every(1500, (cx) => {
+        const ws = shared("pqmux.ws");
+        if (!ws || ws.main || !ws.branch) return;
+        const r = this.rv[ws.path];
+        if (!r || Date.now() - r.at > 12000) this.loadReview(ws, cx);
+      });
+    }
+    if (this.panel === "features") {
+      cx.timer.every(8000, (cx) => { if (window()?.visible !== false) this.loadFeatures(this.root(), cx, true); });
+    }
+    if (["projects", "features", "sessions", "overview"].includes(this.panel)) {
+      // the clock: every second while a cache is about to expire, else every 10 s
+      cx.timer.every(1000, (cx) => {
+        const now = Date.now() / 1000;
+        if (this.panel === "features") {  // a newly picked project: fetch its features now
+          const root = this.root();
+          this.runPendingSetup();
+          if (root && !this.features[root]) this.loadFeatures(root, cx);
+          if (root && Date.now() - (this.historyAt[root] || 0) > 30000) this.loadHistory(root, cx);
+          this.syncWorkstream(root);
+        }
+        if (this.panel === "sessions") this.syncView();
+        if (this.panel === "overview") {
+          const ws = shared("pqmux.ws");
+          if (ws && Date.now() - (this.ovAt[ws.path] || 0) > 15000) this.loadOverview(ws, cx);
+          if (ws && Date.now() - (this.historyAt[ws.root] || 0) > 30000) this.loadHistory(ws.root, cx);
+        }
+        const urgent = Object.values(sessionsNow()).some((s) => s.last_api && s.last_api + s.ttl - now < 600 && s.last_api + s.ttl > now);
+        if (urgent || now - this.now >= 10) { this.now = now; cx.notify(); }
+      });
+    }
+  }
+
+  // Dock badge = agents blocked or asking; a toast when an idle agent's big cache is about to expire
+  watchAttention() {
+    const now = Date.now() / 1000;
+    const q = attention(now);
+    const n = q.filter((a) => a.rank <= 1).length;
+    if (n !== this.badge) { this.badge = n; setBadge(n ? String(n) : null); }
+    const roots = shared("pqmux.roots") || [];
+    for (const a of q) {
+      if (a.rank !== 3 || !a.x.s?.last_api || (a.x.s.ctx || 0) < 20000) continue;
+      const key = `${a.x.a.address}:${a.x.s.last_api}`;
+      if (this.nudged[key]) continue;
+      this.nudged[key] = true;
+      const rem = a.x.s.last_api + a.x.s.ttl - now;
+      notify({
+        title: `Cache expires in ${dur(rem)}`,
+        body: `${base(projectOf(a.x.cwd, roots) || a.x.cwd)} · ${a.x.s.title || a.x.a.title || a.x.a.address}: reply now to keep ${Math.round(a.x.s.ctx / 1000)}k tokens cached, or let it go.`,
+        level: "warning", timeout: 20000, action: { name: "agent.focus", args: { terminal: a.x.a.address } },
+      });
+    }
+  }
+
+  loadReview(ws, cx) {
+    this.rv[ws.path] = { ...(this.rv[ws.path] || {}), at: Date.now() };
+    cx.spawn(async (cx) => {
+      const d = await call("review", ws.path, ws.base || "main");
+      if (!d) return;
+      const old = this.rv[ws.path]?.data;
+      this.rv[ws.path] = { data: d, at: Date.now() };
+      this.sel = this.sel || {};
+      if (!this.sel[ws.path] && d.files?.length) this.sel[ws.path] = d.files[0].file;   // open the first file
+      const sel = this.sel[ws.path];
+      if (sel && (JSON.stringify(old) !== JSON.stringify(d) || !this.diffs[`${ws.path}|${sel}`])) await this.loadDiff(ws, sel);
+      if (JSON.stringify(old) !== JSON.stringify(d)) cx.notify();
+    });
+  }
+
+  async loadDiff(ws, file) {
+    const d = await call("review-diff", ws.path, ws.base || "main", file);
+    if (d) this.diffs[`${ws.path}|${file}`] = d.diff + (d.cut ? "\n(diff cut at 300 KB)" : "");
+  }
+
+  // a new workstream's install command runs in a terminal beside its agent once its tab exists
+  runPendingSetup() {
+    const p = this.pendingSetup;
+    if (!p) return;
+    if (Date.now() - p.at > 30000) { this.pendingSetup = null; return; }
+    const [, tab] = wsTab(p.ws);
+    const ps = tab ? panes().filter((x) => x.tab === tab.id && x.terminal) : [];
+    if (!ps.length) return;
+    this.pendingSetup = null;
+    run("pane.split", { direction: "down", pane: ps[ps.length - 1].pane, argv: termArgv(p.ws, p.cmd) });
+  }
+
+  refreshProjects(cx) {
+    cx.spawn(async (cx) => {
+      const list = await call("projects");
+      if (Array.isArray(list)) { this.projects = list; cx.notify(); }
+    });
+  }
+
+  pollSessions(cx) {
+    cx.spawn(async (cx) => {
+      const data = await call("sessions");
+      if (data && JSON.stringify(data) !== JSON.stringify(sessionsNow())) setShared("pqmux.sessions", data);
+    });
+  }
+
+  loadFeatures(root, cx, force = false) {
+    if (!root || this.loading[root] || (!force && this.features[root])) return;
+    this.loading[root] = true;
+    cx.spawn(async (cx) => {
+      const list = await call("features", root);
+      this.loading[root] = false;
+      if (Array.isArray(list)) { this.features[root] = list; cx.notify(); }
+    });
+  }
+
+  // pqmux.ws = the workstream the right side is about: the shown tab's, else the project's main
+  syncWorkstream(root) {
+    const feats = root && this.features[root];
+    if (!feats || !feats.length) return;
+    const ws = shared("pqmux.ws");
+    const tab = shownTab();
+    let f = null;
+    if (tab && tabProject(tab.id, shared("pqmux.roots") || [root]) === root && tab.id !== this.wsTab) {
+      this.wsTab = tab.id;
+      const p = panes().find((x) => x.tab === tab.id && x.cwd);
+      const x = liveSessions().find((l) => l.a.tab === tab.id);
+      f = featureOf(x?.cwd || p?.cwd, feats);
+    }
+    if (!f && ws?.root !== root) f = feats.find((x) => x.main) || feats[0];
+    if (f && (ws?.path !== f.path || ws?.root !== root)) { setShared("pqmux.ws", wsOf(root, f)); return; }
+    // same workstream, newer facts (stage, task): keep the shared copy current
+    const cur = ws?.root === root && feats.find((x) => x.path === ws.path);
+    if (cur && JSON.stringify(wsOf(root, cur)) !== JSON.stringify(ws)) setShared("pqmux.ws", wsOf(root, cur));
+  }
+
+  // every session the project ever had (pqmux-history keeps <repo>/.git/pqmux/sessions.json)
+  loadHistory(root, cx) {
+    this.historyAt[root] = Date.now();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec(PY, [`${home()}/.local/bin/pqmux-history`, "--root", root, "--json", "list"], { timeout: 60000 });
+        if (r.code === 0) { this.history[root] = JSON.parse(r.stdout); cx.notify(); }
+      } catch (e) {}
+    });
+  }
+
+  loadOverview(ws, cx) {
+    this.ovAt[ws.path] = Date.now();
+    cx.spawn(async (cx) => {
+      const o = await call("overview", ws.path);
+      if (o && !o.error) { this.ov[ws.path] = o; cx.notify(); }
+    });
+  }
+
+  resumeSession(root, h) {
+    const folder = (h.cwds || []).find((c) => projectOf(c, [root]) === root);
+    if (!folder || !h.transcript_exists) return;
+    const name = (h.title || "resumed").slice(0, 24);
+    const argv = [...claudeArgv(), "--resume", h.id];
+    const space = spaceFor(root);
+    if (space) { run("space.select", { id: space.id }); run("tab.new", { name, space: space.id, folder, argv }); }
+    else run("space.new", { name: base(root), folder, tab: name, argv });
+    setShared("pqmux.view", "agent");
+  }
+
+  roots() {
+    const known = (shared("pqmux.roots") || []);
+    return this.projects.length ? this.projects.map((p) => p.root) : known;
+  }
+
+  // selected project: what the person picked, else the shown space's project
+  root() {
+    const picked = shared("pqmux.project");
+    if (picked) return picked;
+    const active = spaces().find((s) => s.active);
+    return active ? projectOf(active.folder, shared("pqmux.roots") || []) : null;
+  }
+
+  // ---------------------------------------------------------------- actions
+  openFeature(root, f, feats) {
+    const space = spaceFor(root);
+    if (!space) {
+      run("space.new", { name: base(root), folder: f.path, tab: f.name, argv: claudeArgv() });
+      return;
+    }
+    const tabs = tabsFor(space, f, feats);
+    if (tabs.length) {
+      run("space.select", { id: space.id });
+      run("tab.select", { id: tabs[0].id });
+    } else {
+      run("space.select", { id: space.id });
+      run("tab.new", { name: f.name, space: space.id, folder: f.path, argv: claudeArgv() });
+    }
+  }
+
+  addSession(root, f, feats) {
+    const space = spaceFor(root);
+    const tab = space && tabsFor(space, f, feats)[0];
+    if (!tab) return this.openFeature(root, f, feats);
+    run("space.select", { id: space.id });
+    run("tab.select", { id: tab.id });
+    const ps = panes().filter((p) => p.tab === tab.id && p.terminal);
+    const last = ps[ps.length - 1];
+    run("pane.split", { direction: "down", pane: last?.pane, argv: claudeArgv() });
+  }
+
+  // new workstream: a name, then the task (the agent's first message; may stay empty)
+  startAdding(cx) {
+    this.adding = true;
+    this.input = InputState.new({ value: "" });
+    this.taskInput = InputState.new({ value: "" });
+    this.input.on("submit", () => this.taskInput.focus());
+    this.taskInput.on("submit", (_e, cx) => this.createFeature(cx));
+    this.input.focus();
+    cx.notify();
+  }
+
+  createFeature(cx) {
+    const name = (this.input?.value() || "").trim();
+    const task = (this.taskInput?.value() || "").trim();
+    const root = this.root();
+    this.adding = false;
+    if (!name || !root) { cx.notify(); return; }
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      const f = await call("new-feature", root, name, task);
+      this.busy = false;
+      if (!f || f.error) {
+        notify({ title: "New workstream failed", body: f?.error || "pqmultiplexer.py did not answer", level: "error" });
+      } else {
+        const list = await call("features", root);
+        if (Array.isArray(list)) this.features[root] = list;
+        const ws = wsOf(root, (list || []).find((x) => x.path === f.path) || f);
+        setShared("pqmux.ws", ws);
+        launchIn(ws, "agent", null, task || null);
+        if (f.setup) this.pendingSetup = { ws, cmd: f.setup, at: Date.now() };
+        notify({ title: `Workstream ${f.name}`, level: "success", timeout: 6000,
+          body: [`${f.branch} in ${base(f.path)}`, f.copied?.length ? `copied ${f.copied.join(", ")}` : "",
+            f.setup ? `running ${f.setup}` : "", f.ports ? `ports ${f.ports}-${f.ports + 9}` : ""].filter(Boolean).join(" · ") });
+      }
+      cx.notify();
+    });
+  }
+
+  removeFeature(root, f, cx) {
+    cx.spawn(async (cx) => {
+      const r = await call("remove-feature", root, f.path);
+      if (!r || r.error) notify({ title: `Can't remove ${f.name}`, body: r?.error || "no answer", level: "warning" });
+      else notify({ title: `Removed ${f.name}`, body: `worktree gone, branch ${f.branch} kept`, level: "success" });
+      this.loadFeatures(root, cx, true);
+    });
+  }
+
+  // ---------------------------------------------------------------- render
+  render(cx) {
+    const t = theme();
+    if (this.panel === "brand") return this.renderBrand(t);
+    if (this.panel === "spacer") return div().size_full();
+    if (this.panel === "features") return this.renderFeatures(t, cx);
+    if (this.panel === "sessions") return this.renderSessions(t);
+    if (this.panel === "empty-agent") return this.renderEmpty(t, "agent");
+    if (this.panel === "empty-terminal") return this.renderEmpty(t, "terminal");
+    if (this.panel === "empty-project") return this.renderEmptyProject(t);
+    if (this.panel === "overview") return this.renderOverview(t);
+    if (this.panel === "review") return this.renderReview(t, cx);
+    if (this.panel === "menu") return this.renderMenu(t);
+    return this.renderProjects(t);
+  }
+
+  heading(t, title, extra) {
+    return h_flex().h(30).flex_none().px(12).items_center().justify_between()
+      .text_size(11.5).font_medium().text_color(t.dim).child(title).when(Boolean(extra), (el) => el.child(extra));
+  }
+
+  renderBrand(t) {
+    return h_flex().size_full().pl(84).items_center().text_size(12.5).font_semibold().text_color(t.muted).child("PqMultiplexer");
+  }
+
+  renderProjects(t) {
+    const now = this.now;
+    const roots = this.projects.map((p) => p.root);
+    if (roots.length && JSON.stringify(roots) !== JSON.stringify(shared("pqmux.roots"))) setShared("pqmux.roots", roots);
+    const live = liveSessions();
+    const selected = this.root();
+    const rows = this.projects.map((p) => {
+      const space = spaceFor(p.root);
+      const ss = live.filter((x) => projectOf(x.cwd, roots) === p.root);
+      const status = worst([...(space ? [space.status] : []), ...ss.map((x) => x.status)]);
+      const last = Math.max(p.last || 0, ...ss.map((x) => x.s?.last_api || 0));
+      return { ...p, space, ss, status, last, rank: status === "blocked" || status === "working" ? 0 : space ? 1 : 2 };
+    }).sort((a, b) => a.rank - b.rank || b.last - a.last || a.name.localeCompare(b.name));
+
+    // Claude sessions outside every project (e.g. one started in ~): listed apart, never in a project
+    const others = live.filter((x) => !projectOf(x.cwd, roots));
+    const otherRows = others.map((x) => {
+      const [k, r] = cacheKind(x.s, now, x.status);
+      return h_flex().id(`cp-o-${x.a.address}`).h(28).px(6).gap(6).flex_none().items_center().rounded(7).cursor_pointer()
+        .when(x.a.focused, (el) => el.bg(t.selected)).hover((s) => s.bg(x.a.focused ? t.selected : t.hover))
+        .tooltip(`${x.cwd || ""} · not in a project`)
+        .on_click(() => run("pane.focus", { pane: x.a.pane }))
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "agent", terminal: x.a.address, pane: x.a.pane }, 12); })
+        .child(mark(t, x.status))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted)
+          .child(`${x.a.space_name} · ${x.s?.title || x.a.title || x.a.address}`))
+        .child(div().flex_none().text_size(11.5).text_color(kindColor(t, k)).child(cacheText(k, r)));
+    });
+
+    const needs = attention(now).map((q) => {
+      const x = q.x;
+      const col = q.rank <= 1 ? t.blocked : q.rank === 2 ? t.done : t.blocked;
+      return v_flex().id(`cp-n-${x.a.address}`).px(8).py(4).flex_none().rounded(7).cursor_pointer()
+        .hover((st) => st.bg(t.hover)).tooltip(x.s?.last_text ? `“…${x.s.last_text}”` : x.cwd || "")
+        .on_click(() => jumpTo(x))
+        .child(h_flex().gap(6).items_center()
+          .child(mark(t, q.rank <= 1 ? "blocked" : q.rank === 2 ? "done" : "idle"))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground)
+            .child(`${base(projectOf(x.cwd, roots) || x.cwd || "")} · ${x.s?.title || x.a.title || x.a.address}`)))
+        .child(div().pl(20).truncate().text_size(11).text_color(col).child(q.why));
+    });
+
+    return v_flex().size_full().min_h(0).text_size(13)
+      .when(needs.length > 0, (el) => el
+        .child(this.heading(t, "Needs you", div().text_color(t.dim).opacity(0.8).tooltip("⌘J jumps to the first").child(`${needs.length} · ⌘J`)))
+        .child(v_flex().px(6).pb(6).gap(1).children(needs)))
+      .when(otherRows.length > 0, (el) => el
+        .child(this.heading(t, "Other sessions", div().text_color(t.dim).opacity(0.8).child(String(otherRows.length))))
+        .child(v_flex().px(6).pb(6).gap(1).children(otherRows)))
+      .child(this.heading(t, "Projects", div().text_color(t.dim).opacity(0.8).child(String(rows.length))))
+      .child(v_flex().id("cp-projects").flex_1().min_h(0).px(6).pb(8).gap(1).overflow_y_scrollbar().children(rows.map((r) => {
+        const [kind, rem] = groupCache(r.ss, now);
+        const right = kind ? cacheText(kind, rem) : ago(r.last, now);
+        const isSel = r.root === selected;
+        const short = r.root.startsWith(home()) ? "~" + r.root.slice(home().length) : r.root;
+        const n = r.ss.length;
+        const bright = r.rank < 2 || isSel;
+        const top = groupPick(r.ss, now);
+        const showCache = Boolean(kind) && kind !== "new";
+        return v_flex().id(`cp-p-${r.name}`).h(showCache ? 72 : 54).px(8).py(6).gap(2).flex_none().justify_center().rounded(8).cursor_pointer()
+          .when(isSel, (el) => el.bg(t.selected)).hover((s) => s.bg(isSel ? t.selected : t.hover))
+          .tooltip(r.root)
+          .on_click(() => selectProject(r.root))
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "project", root: r.root }, 11); })
+          .child(h_flex().gap(7).items_center()
+            .child(r.icon
+              ? div().size(18).flex_none().rounded(4).overflow_hidden().child(image(r.icon).size(18))
+              : h_flex().size(18).flex_none().rounded(4).items_center().justify_center().bg(t.raised)
+                  .text_size(10.5).font_semibold().text_color(t.muted).child((r.name[0] || "?").toUpperCase()))
+            .child(div().flex_1().min_w(0).truncate().text_size(13.5)
+              .text_color(bright ? t.foreground : t.muted).when(r.rank < 2, (el) => el.font_medium()).child(r.name))
+            .when(r.status && r.status !== "idle", (el) => el.child(mark(t, r.status)))
+            .child(div().flex_none().text_size(11.5).text_color(kind ? kindColor(t, kind) : t.dim).child(right)))
+          .child(h_flex().pl(25).gap(6).items_center().text_size(11).text_color(t.dim)
+            .child(div().flex_1().min_w(0).truncate().child(short))
+            .child(div().flex_none().px(5).rounded(4).when(n > 0, (el) => el.bg(t.raised).text_color(t.muted))
+              .child(n === 0 ? "no sessions" : n === 1 ? "1 session" : `${n} sessions`)))
+          .when(showCache, (el) => el.child(div().pl(25).truncate().text_size(11).text_color(kindColor(t, kind))
+            .child(cacheLong(kind, rem, top?.s, now))));
+      })));
+  }
+
+  renderFeatures(t, cx) {
+    const now = this.now;
+    const root = this.root();
+    if (!root) {
+      return v_flex().size_full().child(this.heading(t, "Workstreams"))
+        .child(div().px(14).text_size(12).text_color(t.dim).child("Pick a project on the left."));
+    }
+    // features load from the clock in init (a fetch started from render does not run)
+    const feats = this.features[root] || [];
+    const space = spaceFor(root);
+    const live = liveSessions().filter((x) => projectOf(x.cwd, shared("pqmux.roots") || [root]) === root);
+    const activeTab = space?.tabs.find((x) => x.active)?.id;
+
+    const plus = div().id("cp-add").px(6).rounded(5).text_size(15).text_color(t.dim).cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("New workstream: worktree + branch + Claude")
+      .on_click((_e, cx) => this.startAdding(cx)).child("+");
+
+    const rows = feats.map((f) => {
+      const tabs = tabsFor(space, f, feats);
+      const ss = live.filter((x) => featureOf(x.cwd, feats) === f);
+      const status = worst(ss.map((x) => x.status));
+      const [kind, rem] = groupCache(ss, now);
+      const shown = shared("pqmux.ws")?.path === f.path;
+      const git = [f.branch || "no git", f.dirty ? `±${f.dirty}` : "", f.ahead ? `↑${f.ahead}` : "", f.behind ? `↓${f.behind}` : ""].filter(Boolean).join("  ");
+      const id = f.name.replace(/[^a-zA-Z0-9-]/g, "_");
+      const action = (aid, label, tip, fn) => div().id(aid).px(5).rounded(5).text_size(11.5).text_color(t.dim)
+        .hover((s) => s.bg(t.raised).text_color(t.foreground)).tooltip(tip)
+        .on_click((e, cx) => { cx.stop_propagation(); fn(cx); }).child(label);
+
+      const head = v_flex().id(`cp-f-${id}`).px(8).py(5).gap(2).rounded(8).cursor_pointer()
+        .when(shown, (el) => el.bg(t.selected)).hover((s) => s.bg(shown ? t.selected : t.hover))
+        .on_click(() => {
+          setShared("pqmux.ws", wsOf(root, f));
+          const [sp, tb] = wsTab(wsOf(root, f));
+          if (tb) { run("space.select", { id: sp.id }); run("tab.select", { id: tb.id }); }
+          showView("overview");
+        })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "workstream", ws: wsOf(root, f) }, f.main ? 9 : 11); })
+        .child(h_flex().gap(6).items_center()
+          .child(mark(t, status))
+          .child(div().flex_1().min_w(0).truncate().font_medium().text_color(tabs.length ? t.foreground : t.muted).child(f.name))
+          .child(action(`cp-s-${id}`, "+ agent", "Another Claude agent in this workstream", () => this.addSession(root, f, feats)))
+          .when(!f.main && !tabs.length, (el) => el.child(action(`cp-rm-${id}`, "remove", "Remove the worktree (branch kept)", (cx) => this.removeFeature(root, f, cx))))
+          .when(Boolean(kind), (el) => el.child(div().flex_none().text_size(11.5).text_color(kindColor(t, kind)).child(cacheText(kind, rem)))))
+        .when(Boolean(f.task), (el) => el.child(div().pl(20).truncate().text_size(11.5).text_color(t.muted).child(f.task)))
+        .child(h_flex().pl(20).gap(8).items_center().text_size(11.5)
+          .when(Boolean(f.stage), (el) => el.child(div().flex_none().px(5).rounded(4).text_size(10.5)
+            .bg(t.raised).text_color(f.stage === "merged" ? t.done : f.stage === "review" ? t.accent : t.muted)
+            .tooltip({ new: "No commits yet", active: "Work in progress (uncommitted changes)", review: "Committed work not yet merged: review it", merged: "Merged: finish it from the right-click menu" }[f.stage])
+            .child(f.stage)))
+          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(git))
+          .when(Boolean(kind) && kind !== "new", (el) => el.child(div().flex_none().text_color(kindColor(t, kind))
+            .child(cacheLong(kind, rem, groupPick(ss, now)?.s, now)))));
+
+      const sessionRows = ss.map((x, i) => {
+        const [k, r] = cacheKind(x.s, now, x.status);
+        return h_flex().id(`cp-ss-${x.a.address}`).h(24).pl(28).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+          .when(x.a.focused, (el) => el.bg(t.hover)).hover((s) => s.bg(t.hover))
+          .on_click(() => {
+            if (x.a.space) run("space.select", { id: x.a.space });
+            if (x.a.tab) run("tab.select", { id: x.a.tab });
+            showView("agent");
+            run("agent.focus", { terminal: x.a.address });
+          })
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "agent", terminal: x.a.address, pane: x.a.pane }, 20); })
+          .child(div().text_size(11).text_color(t.dim).child(i === ss.length - 1 ? "└" : "├"))
+          .child(mark(t, x.status))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(x.a.focused ? t.foreground : t.muted)
+            .child(x.s?.title || x.a.title || x.a.address))
+          .child(div().flex_none().text_size(11.5).text_color(kindColor(t, k)).child(cacheLong(k, r, x.s, now)));
+      });
+      return v_flex().gap(1).child(head).children(sessionRows);
+    });
+
+    return v_flex().size_full().min_h(0).text_size(13)
+      .child(this.heading(t, h_flex().gap(6).child("Workstreams").child(div().text_color(t.muted).child(base(root))), plus))
+      .when(this.adding, (el) => el.child(v_flex().px(10).pb(8).gap(4)
+        .child(div().text_size(11).text_color(t.dim).child("Name"))
+        .child(Input.new(this.input).h(30).px(8).rounded(7).border_1().border_color(t.accent).bg(t.background).text_size(12.5).text_color(t.foreground))
+        .child(div().pt(2).text_size(11).text_color(t.dim).child("Task: Claude's first message (optional)"))
+        .child(Input.new(this.taskInput).h(30).px(8).rounded(7).border_1().border_color(t.border).bg(t.background).text_size(12.5).text_color(t.foreground))
+        .child(div().text_size(11).text_color(t.dim).child(`Enter: worktree ${base(root)}.worktrees/<name> on feat/<name>, copies .env / .worktreeinclude files, installs, starts Claude`))))
+      .when(this.busy, (el) => el.child(div().px(14).pb(6).text_size(11.5).text_color(t.dim).child("creating worktree…")))
+      .child(v_flex().id("cp-features").flex_1().min_h(0).px(6).pb(8).gap(4).overflow_y_scrollbar()
+        .when(!feats.length, (el) => el.child(div().px(8).text_size(12).text_color(t.dim).child("loading…")))
+        .children(rows)
+        .child(this.renderHistory(t, root)));
+  }
+
+  renderHistory(t, root) {
+    const now = this.now;
+    const all = (this.history[root] || []).filter((h) => !h.live);
+    const shown = this.historyOpen ? all.slice(0, 40) : all.slice(0, 5);
+    const link = (id, label, tip, fn) => div().id(id).px(5).rounded(5).text_size(11.5).text_color(t.dim)
+      .hover((s) => s.bg(t.raised).text_color(t.foreground)).tooltip(tip)
+      .on_click((e, cx) => { cx.stop_propagation(); fn(cx); }).child(label);
+    const rows = shown.map((h) => {
+      const id = h.id.slice(0, 8);
+      const canResume = h.transcript_exists && (h.cwds || []).some((c) => projectOf(c, [root]) === root);
+      const title = h.title || (h.first_prompt || "").split("\n")[0] || "(untitled)";
+      return v_flex().id(`cp-h-${id}`).px(8).py(4).gap(1).rounded(7).hover((s) => s.bg(t.hover))
+        .tooltip(`${h.first_prompt || ""}\n\n${h.id}`.trim())
+        .child(h_flex().gap(6).items_center()
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(title))
+          .when(canResume, (el) => el.child(link(`cp-hr-${id}`, "resume", "Continue this conversation in a new agent tab", () => this.resumeSession(root, h))))
+          .child(link(`cp-hl-${id}`, "log", "Open the readable conversation in VS Code",
+            (cx) => cx.spawn(async () => { try { await exec("open", ["-a", "Visual Studio Code", h.log]); } catch (e) {} }))))
+        .child(div().truncate().text_size(11).text_color(t.dim)
+          .child([h.workstream || "-", `${h.prompts || 0} prompts`, h.cost_usd ? `$${h.cost_usd.toFixed(2)}` : "", h.last_active ? `${ago(h.last_active, now)} ago` : "", !h.transcript_exists ? "log only" : ""].filter(Boolean).join(" · ")));
+    });
+    const more = all.length > 5 ? div().id("cp-h-more").px(8).py(2).text_size(11.5).text_color(t.dim).cursor_pointer()
+      .hover((s) => s.text_color(t.foreground))
+      .on_click((_e, cx) => { this.historyOpen = !this.historyOpen; cx.notify(); })
+      .child(this.historyOpen ? "show fewer" : `show all ${all.length}`) : null;
+    return v_flex().pt(10).gap(1)
+      .child(h_flex().px(8).h(24).items_center().justify_between().text_size(11.5).font_medium().text_color(t.dim)
+        .child("History").child(div().opacity(0.8).child(String(all.length))))
+      .when(!this.history[root], (el) => el.child(div().px(8).text_size(11.5).text_color(t.dim).child("reading past sessions…")))
+      .when(Boolean(this.history[root]) && !all.length, (el) => el.child(div().px(8).text_size(11.5).text_color(t.dim).child("no past sessions yet")))
+      .children(rows)
+      .when(Boolean(more), (el) => el.child(more));
+  }
+
+  // strip over the terminals: the shown tab's sessions with their cache timers
+  // keep the right side on the shown workstream: its agent, its chosen shell, the right stack child
+  syncView() {
+    const tab = shownTab();
+    if (!tab) return;
+    const roots = shared("pqmux.roots") || [];
+    const sel = shared("pqmux.project");
+    const tabRoot = tabProject(tab.id, roots);
+    if (tab.id !== this.syncedTab && tabRoot && tabRoot !== sel) setShared("pqmux.project", tabRoot);  // switched elsewhere
+    const away = Boolean(shared("pqmux.project")) && tabRoot !== shared("pqmux.project");
+    let tp = tabPanes(tab.id);
+    const pend = shared("pqmux.pending");
+    if (pend && pend.tab === tab.id) {
+      const fresh = tp.all.find((p) => !pend.known.includes(p.pane));
+      if (fresh && pend.kind === "agent") {
+        const like = shared("pqmux.agentlike") || [];
+        if (!like.includes(fresh.pane)) { setShared("pqmux.agentlike", [...like, fresh.pane].slice(-50)); tp = tabPanes(tab.id); }
+        if (agents().some((a) => a.pane === fresh.pane)) {   // Claude is up: show it
+          setShared("pqmux.pending", null);
+          run("agent.focus", { terminal: fresh.terminal });
+        }
+      } else if (fresh) {
+        setShared("pqmux.pending", null);
+        pickShell(tab.id, fresh.terminal);
+      }
+      if (shared("pqmux.pending") && Date.now() - pend.at > 30000) setShared("pqmux.pending", null);
+    }
+    if (tab.id !== this.syncedTab) {   // a different workstream: show its first agent
+      this.syncedTab = tab.id;
+      const fa = focused()?.agent;
+      if (tp.agents.length && !tp.agents.some((p) => p.terminal === fa)) run("agent.focus", { terminal: tp.agents[0].terminal });
+    }
+    const want = (shared("pqmux.term") || {})[tab.id];
+    const cur = terminalBlock();
+    const target = tp.shells.find((p) => p.terminal === want)?.terminal
+      || (tp.shells.some((p) => p.terminal === cur) ? cur : tp.shells[0]?.terminal);
+    if (target && target !== cur) setTerminalBlock(target);
+    // a stack switch made outside the strip (palette, keys, CLI) becomes the wanted view
+    const now = activeView();
+    let v = wantedView();
+    if (this.lastChild && now !== this.lastChild) {
+      const w = now === "noagent" ? "agent" : now === "noterm" ? "terminal" : now;
+      // setShared lands later, so use the new view in this pass too
+      if (w !== "noproject" && w !== v) { setShared("pqmux.view", w); v = w; }
+    }
+    const child = away && (v === "agent" || v === "terminal") ? "noproject" : childFor(v, tp);
+    if (now !== child) run("layout.select", { stack: "view", child });
+    this.lastChild = child;
+  }
+
+  renderMenu(t) {
+    const items = menuItems(props());
+    const actions = items.map((it, i) => [it, i]).filter(([it]) => it.run);
+    const close = () => closeOverlay(props().overlay);
+    const choose = (it) => { close(); it.run(); };
+    return v_flex().id("pm-menu").track_focus(this.handle).size_full().p(5).bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        const pos = actions.findIndex(([, i]) => i === this.at);
+        if (e.key === "down") this.at = actions[(pos + 1) % actions.length]?.[1];
+        else if (e.key === "up") this.at = actions[(pos - 1 + actions.length) % actions.length]?.[1];
+        else if (e.key === "enter") { const it = items[this.at]; if (it?.run) choose(it); }
+        else if (e.key === "escape") close();
+        else return;
+        cx.notify();
+      })
+      .children(items.map((it, i) => {
+        if (it.sep) return div().mx(7).my(4).h(1).flex_none().bg(t.border);
+        if (it.title) return div().px(8).pt(i ? 6 : 3).pb(3).flex_none().truncate().text_size(11).font_medium().text_color(t.dim).child(it.title);
+        return h_flex().id(`pm-${i}`).h(30).flex_none().px(8).gap(9).rounded(7).items_center().cursor_pointer()
+          .text_color(it.danger ? t.blocked : t.foreground)
+          .when(i === this.at, (el) => el.bg(t.selected)).hover((s) => s.bg(t.hover))
+          .on_click(() => choose(it))
+          .child(svg(ICON(it.icon || "terminal")).size(14).flex_none().text_color(it.danger ? t.blocked : t.muted))
+          .child(div().flex_1().truncate().child(it.label));
+      }));
+  }
+
+  renderOverview(t) {
+    const ws = shared("pqmux.ws");
+    if (!ws) return v_flex().size_full().items_center().justify_center().text_size(13).text_color(t.muted).child("Pick a workstream");
+    const o = this.ov[ws.path];
+    const now = this.now;
+    const section = (title, extra) => h_flex().pt(18).pb(6).items_center().justify_between()
+      .text_size(11.5).font_medium().text_color(t.dim).child(title).when(extra != null, (el) => el.child(extra));
+    const btn = (id, label, solid, fn, tip) => h_flex().id(id).h(28).px(12).flex_none().items_center().rounded(7).cursor_pointer()
+      .text_size(12.5).font_medium().when(solid, (el) => el.bg(t.solid).text_color(t.solid_foreground))
+      .when(!solid, (el) => el.border_1().border_color(t.border).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .when(Boolean(tip), (el) => el.tooltip(tip)).on_click(fn).child(label);
+    const short = ws.path.startsWith(home()) ? "~" + ws.path.slice(home().length) : ws.path;
+
+    // scripts, grouped
+    const groups = {};
+    for (const sc of o?.scripts || []) (groups[sc.group] = groups[sc.group] || []).push(sc);
+    const scriptRows = Object.entries(groups).map(([g, list]) => v_flex().gap(1)
+      .child(div().pt(6).pb(2).text_size(11).text_color(t.dim).child(g))
+      .children(list.map((sc, i) => h_flex().id(`ov-s-${g}-${i}`).h(28).px(8).gap(10).items_center().rounded(6).cursor_pointer()
+        .hover((s) => s.bg(t.hover)).tooltip(`Run in a new terminal: ${sc.cmd}`)
+        .on_click(() => launchIn(ws, "terminal", sc.cmd))
+        .child(div().text_size(11).text_color(t.accent).child("▶"))
+        .child(div().w(180).flex_none().truncate().text_size(12.5).text_color(t.foreground).child(sc.name))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).font_family("Menlo").child(sc.cmd)))));
+
+    // this workstream's past sessions
+    const hist = (this.history[ws.root] || []).filter((h) => (h.workstream || "main") === ws.name);
+    const histRows = hist.slice(0, 12).map((h) => {
+      const id = h.id.slice(0, 8);
+      const canResume = h.transcript_exists && (h.cwds || []).some((c) => within(c, ws.path));
+      return h_flex().id(`ov-h-${id}`).px(8).py(5).gap(10).items_center().rounded(6).hover((s) => s.bg(t.hover))
+        .tooltip(`${h.first_prompt || ""}`.slice(0, 400))
+        .child(div().flex_none().w(8).h(8).rounded(4).bg(h.live ? t.working : t.border))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().truncate().text_size(12.5).text_color(t.foreground).child(h.title || (h.first_prompt || "").split("\n")[0] || "(untitled)"))
+          .child(div().truncate().text_size(11).text_color(t.dim)
+            .child([h.last_active ? `${ago(h.last_active, now)} ago` : "", `${h.prompts || 0} prompts`, h.cost_usd ? `$${h.cost_usd.toFixed(2)}` : "", (h.branches || []).join(", "), h.live ? "live" : ""].filter(Boolean).join(" · "))))
+        .when(canResume && !h.live, (el) => el.child(btn(`ov-hr-${id}`, "Resume", false, () => this.resumeSession(ws.root, h))))
+        .child(btn(`ov-hl-${id}`, "Log", false, (_e, cx) => cx.spawn(async () => { try { await exec("open", ["-a", "Visual Studio Code", h.log]); } catch (e) {} })));
+    });
+
+    return v_flex().id("ov").size_full().px(24).pb(24).overflow_y_scrollbar()
+      .child(h_flex().pt(16).gap(10).items_center()
+        .child(div().text_size(18).font_semibold().text_color(t.foreground).child(ws.name))
+        .child(div().text_size(12).text_color(t.dim).child(`${base(ws.root)} · ${ws.branch || ""}`)))
+      .child(div().pt(2).text_size(11.5).text_color(t.dim).child(short))
+      .when(Boolean(ws.task), (el) => el.child(div().pt(8).text_size(13).text_color(t.foreground).child(`Task: ${ws.task}`)))
+      .when(Boolean(ws.ports), (el) => el.child(div().pt(4).text_size(11.5).text_color(t.dim)
+        .child(`Ports ${ws.ports}–${ws.ports + 9}: PORT=${ws.ports} and its own COMPOSE_PROJECT_NAME in this workstream's agents and terminals`)))
+      .child(h_flex().pt(12).gap(8).flex_wrap()
+        .child(btn("ov-agent", "Start Claude", true, () => launchIn(ws, "agent"), "A new Claude Code agent in this workstream"))
+        .child(btn("ov-term", "Open terminal", false, () => launchIn(ws, "terminal")))
+        .when(!ws.main, (el) => el.child(btn("ov-review", "Review", false, () => showView("review"), "Diff against the base branch, comment on lines, send to the agent")))
+        .when(Boolean(o?.setup), (el) => el.child(btn("ov-setup", `Set up: ${o?.setup}`, false, () => launchIn(ws, "terminal", o.setup), "Install dependencies in a terminal")))
+        .child(btn("ov-code", "VS Code ↗", false, (_e, cx) => cx.spawn(async () => { try { await exec("open", ["-a", "Visual Studio Code", ws.path]); } catch (e) {} }))))
+      .when(Boolean(o?.agent_docs?.length), (el) => el.child(div().pt(8).text_size(11.5).text_color(t.dim).child(`Agent instructions: ${o.agent_docs.join(", ")}`)))
+      .child(section("Handoff", o?.handoff ? `${o.handoff.auto ? "automatic" : "by an agent"} · ${ago(o.handoff.mtime, now)} ago` : null))
+      .child(h_flex().gap(8).pb(6)
+        .child(btn("ov-ho-ask", "Ask agent for a handoff", false, () => sendToAgent(ws, "/handoff", false), "Types /handoff into this workstream's agent: it writes decisions, failures and next steps"))
+        .when(Boolean(o?.handoff), (el) => el.child(btn("ov-ho-open", "Open", false, () => openIn("Visual Studio Code", o.handoff.path)))))
+      .when(Boolean(o?.handoff), (el) => el.child(div().p(14).rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .child(TextView.markdown(`ov-ho-${o.handoff.path}`, o.handoff.text).text_size(12.5))))
+      .when(Boolean(o) && !o.handoff, (el) => el.child(div().text_size(12).text_color(t.dim)
+        .child("No handoff yet. The next session here gets the newest one at start; one is written automatically when a session ends.")))
+      .child(section("Scripts", String((o?.scripts || []).length)))
+      .when(!o, (el) => el.child(div().text_size(12).text_color(t.dim).child("looking…")))
+      .when(Boolean(o) && !(o.scripts || []).length, (el) => el.child(div().text_size(12).text_color(t.dim)
+        .child("No scripts found (package.json, Makefile, justfile, Taskfile, pyproject, deno, cargo, go, compose, scripts/).")))
+      .children(scriptRows)
+      .child(section("History", String(hist.length)))
+      .when(!hist.length, (el) => el.child(div().text_size(12).text_color(t.dim).child(this.history[ws.root] ? "no sessions in this workstream yet" : "reading…")))
+      .children(histRows)
+      .child(section("README", o?.readme_path ? base(o.readme_path) : null))
+      .when(Boolean(o?.readme), (el) => el.child(div().p(16).rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .child(TextView.markdown(`ov-readme-${ws.path}`, o.readme).text_size(13))))
+      .when(Boolean(o) && !o.readme, (el) => el.child(div().text_size(12).text_color(t.dim).child("No README.")));
+  }
+
+  // ---------------------------------------------------------------- review
+  // The workstream's branch against its base: files, a file's diff, comments on lines, then one
+  // message to the workstream's agent with all comments. Plus reviewer agent, merge, PR, finish.
+  renderReview(t, cx) {
+    const ws = shared("pqmux.ws");
+    const center = (msg) => v_flex().size_full().items_center().justify_center().gap(6).text_size(13).text_color(t.muted).child(msg);
+    if (!ws) return center("Pick a workstream");
+    if (ws.main || !ws.branch) return center(`${ws.name} is the base branch. Pick a workstream to review its changes against it.`);
+    const r = this.rv[ws.path];
+    const d = r?.data;
+    if (!d) return center("reading changes…");
+    if (d.error) return center(d.error);
+    this.sel = this.sel || {};
+    const files = d.files || [];
+    const sel = this.sel[ws.path] && files.some((f) => f.file === this.sel[ws.path]) ? this.sel[ws.path] : null;
+    const comments = (this.comments[ws.path] = this.comments[ws.path] || []);
+    const btn = (id, label, solid, fn, tip) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(7).cursor_pointer()
+      .text_size(12).font_medium().when(solid, (el) => el.bg(t.solid).text_color(t.solid_foreground))
+      .when(!solid, (el) => el.border_1().border_color(t.border).text_color(t.muted).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+      .when(Boolean(tip), (el) => el.tooltip(tip)).on_click(fn).child(label);
+    const pick = (file) => (_e, cx) => {
+      this.sel[ws.path] = file; this.commenting = null; cx.notify();
+      cx.spawn(async (cx) => { await this.loadDiff(ws, file); cx.notify(); });
+    };
+    const send = (_e, cx) => {
+      const lines = comments.map((c, i) => `${i + 1}. ${c.file}:${c.line} \`${c.code.trim().slice(0, 120)}\`\n   ${c.text}`);
+      const msg = `Review comments on ${ws.branch} (against ${ws.base || "main"}):\n${lines.join("\n")}\nAddress each one, then say what you changed.`;
+      cx.spawn(async (cx) => { if (await sendToAgent(ws, msg)) { this.comments[ws.path] = []; cx.notify(); } });
+    };
+
+    const fileRows = files.map((f) => h_flex().id(`rv-f-${f.file}`).h(26).px(8).gap(6).flex_none().items_center().rounded(6).cursor_pointer()
+      .when(f.file === sel, (el) => el.bg(t.selected)).hover((st) => st.bg(f.file === sel ? t.selected : t.hover))
+      .tooltip(f.file).on_click(pick(f.file))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(f.file.split("/").pop()))
+      .when(f.new, (el) => el.child(div().text_size(10.5).text_color(t.done).child("new")))
+      .child(div().flex_none().text_size(11).text_color(t.done).child(f.add != null ? `+${f.add}` : "bin"))
+      .child(div().flex_none().text_size(11).text_color(t.blocked).child(f.del ? `−${f.del}` : ""))
+      .when(comments.some((c) => c.file === f.file), (el) => el.child(div().text_size(10.5).text_color(t.accent).child("●"))));
+
+    // the selected file's diff, line by line; click a line to comment on it
+    const rows = [];
+    const text = sel ? this.diffs[`${ws.path}|${sel}`] : null;
+    if (sel && text == null) rows.push(div().p(12).text_size(12).text_color(t.dim).child("loading diff…"));
+    if (text != null) {
+      let n = 0, count = 0;
+      for (const l of text.split("\n")) {
+        if (count++ > 3000) { rows.push(div().p(8).text_size(11.5).text_color(t.dim).child("… diff cut at 3000 lines; open the file in VS Code for the rest")); break; }
+        if (/^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename|old mode|new mode)/.test(l)) continue;
+        let kind = "ctx", line = null, body = l.slice(1);
+        if (l.startsWith("@@")) { const m = /\+(\d+)/.exec(l); n = m ? +m[1] : n; kind = "hunk"; body = l; }
+        else if (l.startsWith("+")) { kind = "add"; line = n++; }
+        else if (l.startsWith("-")) { kind = "del"; }
+        else if (l.startsWith(" ")) { line = n++; }
+        else if (!l) continue;
+        else { kind = "hunk"; body = l; }
+        const bg = kind === "add" ? "#32d74b1f" : kind === "del" ? "#ff453a1f" : kind === "hunk" ? t.surface : null;
+        const key = `${sel}:${line}`;
+        const row = h_flex().id(`rv-l-${count}`).min_h(19).flex_none().items_start().when(Boolean(bg), (el) => el.bg(bg))
+          .when(line != null, (el) => el.cursor_pointer().hover((st) => st.bg(t.hover)).on_click((_e, cx) => {
+            this.commenting = { file: sel, line, code: body };
+            this.cinput = InputState.new({ value: "" });
+            this.cinput.on("submit", (_e, cx) => {
+              const v = this.cinput.value().trim();
+              if (v) comments.push({ ...this.commenting, text: v });
+              this.commenting = null; cx.notify();
+            });
+            this.cinput.focus(); cx.notify();
+          }))
+          .child(div().w(46).flex_none().pr(8).text_right().text_size(11).text_color(t.dim).font_family("Menlo").child(line != null ? String(line) : ""))
+          .child(div().w(12).flex_none().text_size(12).font_family("Menlo").text_color(kind === "add" ? t.done : kind === "del" ? t.blocked : t.dim)
+            .child(kind === "add" ? "+" : kind === "del" ? "−" : ""))
+          .child(div().flex_1().min_w(0).text_size(12).font_family("Menlo").whitespace_normal()
+            .text_color(kind === "hunk" ? t.dim : t.foreground).child(body.replace(/\t/g, "    ") || " "));
+        rows.push(row);
+        comments.forEach((c, i) => {
+          if (`${c.file}:${c.line}` !== key) return;
+          rows.push(h_flex().mx(58).my(3).px(10).py(6).gap(8).flex_none().items_start().rounded(7).bg(t.raised).border_1().border_color(t.accent)
+            .child(div().flex_1().text_size(12).text_color(t.foreground).child(c.text))
+            .child(div().id(`rv-cx-${i}`).text_size(12).text_color(t.dim).cursor_pointer().hover((st) => st.text_color(t.foreground))
+              .on_click((_e, cx) => { comments.splice(i, 1); cx.notify(); }).child("×")));
+        });
+        if (this.commenting && this.commenting.file === sel && this.commenting.line === line && line != null) {
+          rows.push(v_flex().mx(58).my(3).gap(3).flex_none()
+            .child(Input.new(this.cinput).h(30).px(8).rounded(7).border_1().border_color(t.accent).bg(t.background).text_size(12.5).text_color(t.foreground))
+            .child(div().text_size(11).text_color(t.dim).child("Enter adds the comment · Esc or another line to cancel")));
+        }
+      }
+    }
+
+    const ahead = (d.commits || []).length;
+    return v_flex().size_full().min_h(0).text_size(13)
+      .child(v_flex().px(16).pt(12).pb(8).gap(6).flex_none()
+        .child(h_flex().gap(10).items_center()
+          .child(div().text_size(15).font_semibold().text_color(t.foreground).child(ws.name))
+          .child(div().text_size(12).text_color(t.dim).child(`${ws.branch} vs ${ws.base || "main"} · ${ahead} commit${ahead === 1 ? "" : "s"} · ${files.length} files${d.dirty ? " · uncommitted changes included" : ""}`)))
+        .when(Boolean(ws.task), (el) => el.child(div().truncate().text_size(12).text_color(t.muted).child(`Task: ${ws.task}`)))
+        .child(h_flex().gap(6).flex_wrap()
+          .child(btn("rv-send", comments.length ? `Send ${comments.length} comment${comments.length === 1 ? "" : "s"} to agent` : "Click a line to comment", comments.length > 0,
+            comments.length ? send : () => {}, "All comments as one message to this workstream's agent (starts one if none runs)"))
+          .child(btn("rv-ask", "Ask an agent to review", false, () => askReviewer(ws), "A new Claude reads the diff and reports findings; it doesn't edit"))
+          .child(btn("rv-merge", `Merge into ${ws.base || "main"}`, false, () => mergeWs(ws), "Runs git merge in the main checkout, in a terminal you can watch"))
+          .child(btn("rv-pr", "Push + PR", false, () => prWs(ws), "git push, then gh pr create --fill"))
+          .when(ws.stage === "merged", (el) => el.child(btn("rv-finish", "Finish", false, (_e, cx) => cx.spawn(async () => finishWs(ws)), "Remove the worktree and delete the merged branch")))))
+      .child(h_flex().flex_1().min_h(0).border_t_1().border_color(t.border)
+        .child(v_flex().id("rv-files").w(240).flex_none().p(6).gap(1).border_r_1().border_color(t.border).overflow_y_scrollbar()
+          .when(!files.length, (el) => el.child(div().p(8).text_size(12).text_color(t.dim).child("No changes against the base yet.")))
+          .children(fileRows)
+          .when(ahead > 0, (el) => el.child(div().pt(12).px(8).pb(4).text_size(11).font_medium().text_color(t.dim).child("Commits"))
+            .children((d.commits || []).map((c) => div().px(8).py(1).truncate().text_size(11.5).text_color(t.muted).child(`${c.sha} ${c.subject}`)))))
+        .child(v_flex().id("rv-diff").flex_1().min_w(0).py(6).overflow_y_scrollbar()
+          .when(!sel, (el) => el.child(div().p(16).text_size(12.5).text_color(t.dim).child(files.length ? "Pick a file on the left." : "")))
+          .children(rows)));
+  }
+
+  renderEmptyProject(t) {
+    const root = shared("pqmux.project");
+    const btn = (id, label, solid, fn) => h_flex().id(id).h(28).px(12).items_center().rounded(7).cursor_pointer()
+      .text_size(12.5).font_medium().when(solid, (el) => el.bg(t.solid).text_color(t.solid_foreground))
+      .when(!solid, (el) => el.border_1().border_color(t.border).text_color(t.muted))
+      .hover((s) => s.opacity(0.9)).on_click(fn).child(label);
+    return v_flex().size_full().items_center().justify_center().gap(10)
+      .child(div().text_size(13).text_color(t.muted).child(root ? `Nothing open in ${base(root)}` : "Pick a project"))
+      .when(Boolean(root), (el) => el.child(h_flex().gap(8)
+        .child(btn("cp-ep-agent", "Start Claude in main", true, () => run("space.new", { name: base(root), folder: root, tab: "main", argv: claudeArgv() })))
+        .child(btn("cp-ep-term", "Open a terminal", false, () => { setShared("pqmux.view", "terminal"); run("space.new", { name: base(root), folder: root, tab: "main" }); }))))
+      .child(div().text_size(11.5).text_color(t.dim).child("or pick a workstream in the middle"));
+  }
+
+  renderEmpty(t, kind) {
+    const agent = kind === "agent";
+    return v_flex().size_full().items_center().justify_center().gap(10)
+      .child(div().text_size(13).text_color(t.muted).child(agent ? "No agent in this workstream" : "No terminal in this workstream"))
+      .child(h_flex().id(`cp-empty-${kind}`).h(28).px(12).items_center().rounded(7).cursor_pointer()
+        .bg(t.solid).text_color(t.solid_foreground).text_size(12.5).font_medium()
+        .hover((s) => s.opacity(0.9))
+        .on_click(() => newPane(kind))
+        .child(agent ? "New Claude agent" : "New terminal"));
+  }
+
+  renderSessions(t) {
+    const now = this.now;
+    const tab = shownTab();
+    const sel = shared("pqmux.project");
+    const away = Boolean(sel) && tab && tabProject(tab.id, shared("pqmux.roots") || []) !== sel;
+    const tp = tab && !away ? tabPanes(tab.id) : { all: [], agents: [], shells: [] };
+    const live = liveSessions();
+    const view = wantedView();
+    const shownAgent = focused()?.agent;
+    const shownShell = terminalBlock();
+    const canClose = tp.all.length > 1;   // the last pane would close the workstream
+
+    const closeX = (id, p, what) => div().id(id).px(3).rounded(4).text_size(12).text_color(t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(`Close this ${what} (ends it)`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); closePane(p); })
+      .child("×");
+    const tabEl = (id, on, color) => h_flex().id(id).h(26).pl(9).pr(4).gap(6).flex_none().items_center().rounded(6).cursor_pointer()
+      .border_1().border_color(on ? color : t.border).when(on, (el) => el.bg(t.selected)).hover((s) => s.bg(on ? t.selected : t.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+
+    const agentTab = (p) => {
+      const x = live.find((l) => l.a.pane === p.pane);
+      const a = agents().find((g) => g.pane === p.pane);
+      const [k, r] = cacheKind(x?.s, now, a?.status);
+      const hit = x?.s?.hit != null ? ` · ${Math.round(x.s.hit * 100)}%` : "";
+      const on = p.terminal === shownAgent;
+      return tabEl(`cp-at-${p.pane}`, on, kindColor(t, k))
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "agent", terminal: p.terminal, pane: p.pane }, 20); })
+        .on_click(() => { setShared("pqmux.view", "agent"); run("layout.select", { stack: "view", child: "agent" }); run("agent.focus", { terminal: p.terminal }); })
+        .child(mark(t, a?.status !== "working" && x?.s?.asks ? "blocked" : a?.status))
+        .child(div().max_w(260).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(x?.s?.title || p.name || p.title || p.terminal))
+        .child(div().text_size(11.5).text_color(kindColor(t, k)).child(cacheText(k, r) + hit))
+        .when(canClose, (el) => el.child(closeX(`cp-ax-${p.pane}`, p, "agent")));
+    };
+    const shellTab = (p) => {
+      const on = p.terminal === shownShell;
+      return tabEl(`cp-st-${p.pane}`, on, t.accent).tooltip(p.cwd || p.title)
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "terminal", terminal: p.terminal, pane: p.pane }, 20); })
+        .on_click(() => { pickShell(tab.id, p.terminal); setShared("pqmux.view", "terminal"); run("layout.select", { stack: "view", child: "terminal" }); run("pane.focus", { terminal: p.terminal }); })
+        .child(div().text_size(11).text_color(t.dim).child("❯"))
+        .child(div().max_w(200).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(p.name || base(p.cwd) || p.title))
+        .when(Boolean(p.title) && !p.name, (el) => el.child(div().max_w(120).truncate().text_size(11).text_color(t.dim).child(p.title)))
+        .when(canClose, (el) => el.child(closeX(`cp-sx-${p.pane}`, p, "terminal")));
+    };
+    const noAgentHere = !agentFolderOk(tp.all[tp.all.length - 1]?.cwd);
+    const plus = (kind) => div().id(`cp-new-${kind}`).h(26).px(8).flex_none().rounded(6).cursor_pointer()
+      .text_size(15).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(kind === "agent" && noAgentHere, (el) => el.opacity(0.4))
+      .tooltip(kind === "agent" ? (noAgentHere ? "Not a project folder: agents start only in a project" : "New Claude agent in this workstream") : "New terminal in this workstream")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(() => newPane(kind)).child("+");
+
+    // cache summary for the agent being shown
+    let summary = div();
+    const act = live.find((x) => x.a.address === shownAgent && tp.agents.some((p) => p.pane === x.a.pane));
+    if (view === "agent" && act) {
+      const [k, r] = cacheKind(act.s, now, act.status);
+      const s = act.s || {};
+      const ttl = s.ttl >= 3600 ? "1 h" : "5 min";
+      const until = s.last_api ? new Date((s.last_api + s.ttl) * 1000).toTimeString().slice(0, 5) : "";
+      const text = k === "live" ? "working" : k === "warm" || k === "warning" ? `cache ${dur(r)} · ${until}`
+        : k === "cold" ? `cache expired ${ago(s.last_api + s.ttl, now)} ago` : "no cache yet";
+      const tip = k === "live" ? "Working: each API call refreshes the prompt cache."
+        : k === "warm" || k === "warning" ? `Prompt cache (${ttl}) stays warm until ${until}. Send before then to reuse it.`
+        : k === "cold" ? "The cache expired: the next prompt writes it again (full price for the whole context)."
+        : "No API call yet.";
+      const frac = k === "live" ? 1 : r != null && r > 0 ? r / s.ttl : 0;
+      summary = h_flex().id("cp-cache").flex_none().gap(7).items_center().tooltip(tip)
+        .child(div().w(44).h(4).rounded(2).bg(t.raised).child(div().h_full().rounded(2).bg(kindColor(t, k)).w(Math.round(44 * frac))))
+        .child(div().text_size(11.5).text_color(kindColor(t, k)).child(text));
+    }
+
+    const seg = (id, label, n) => h_flex().id(`cp-view-${id}`).h(24).px(10).gap(5).items_center().rounded(6).cursor_pointer()
+      .text_size(12).font_medium()
+      .when(view === id, (el) => el.bg(t.selected).text_color(t.foreground))
+      .when(view !== id, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click(() => showView(id))
+      .child(label)
+      .when(n != null && n > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(String(n))));
+    const vscode = h_flex().id("cp-vscode").h(24).px(10).gap(5).flex_none().items_center().rounded(6).cursor_pointer()
+      .border_1().border_color(t.border).text_size(12).text_color(t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Open this workstream's folder in VS Code")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => openVSCode(cx))
+      .child("VS Code ↗");
+
+    const tabs = view === "agent" ? [...tp.agents.map(agentTab), plus("agent")]
+      : view === "terminal" ? [...tp.shells.map(shellTab), plus("terminal")] : [];
+    // two rows: the views (+ cache, VS Code), then this view's agent / terminal tabs at full width
+    return v_flex().size_full().px(10).pt(5).gap(5).text_size(12)
+      .child(h_flex().flex_none().gap(8).items_center()
+        .child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.raised)
+          .child(seg("overview", "Overview")).child(seg("agent", "Agent", tp.agents.length)).child(seg("terminal", "Terminal", tp.shells.length))
+          .child(seg("review", "Review")).child(seg("changes", "Changes")).child(seg("files", "Files")))
+        .child(div().flex_1())
+        .child(summary)
+        .child(vscode))
+      .child(tabs.length ? h_flex().id("cp-tabs").flex_none().h(28).gap(6).items_center().overflow_x_scrollbar().children(tabs)
+        : h_flex().flex_none().h(28).gap(8).items_center().text_size(12).text_color(t.dim).children((() => {
+          const ws = shared("pqmux.ws");
+          if (!ws) return [div().child("Pick a project and a workstream on the left")];
+          return [div().font_medium().text_color(t.muted).child(`${base(ws.root)} · ${ws.name}`),
+            div().child(ws.branch || ""), div().flex_1().min_w(0).truncate().child(ws.task || "")];
+        })()));
+  }
+}

@@ -1,0 +1,5 @@
+__pycache__/
+# written by Herdr for editor typing support
+gpui-kit.d.ts
+jsconfig.json
+.DS_Store

@@ -1,0 +1,100 @@
+# PqMultiplexer
+
+A three-column Herdr layout for one person running Claude Code across many git repos: projects on
+the left, the selected project's workstreams (git worktrees) in the middle, and the selected
+workstream's work on the right (Overview, Agent, Terminal, Review, Changes, Files). Everything
+shows when each agent's prompt cache expires, which agents need you, and what was done before.
+
+![PqMultiplexer](preview.png)
+
+## What you see
+
+Left to right, no title bar (traffic lights at 12,16), dark glass theme `pqglass` with window blur:
+
+1. **Projects column** (250 px, `#141417a6`): "PqMultiplexer" title (44 px), then
+   - **Needs you** (only when non-empty): agents waiting for permission, asking a question,
+     finished, or idle with the cache about to expire; "⌘J" hint.
+   - **Other sessions** (only when non-empty): Claude terminals outside every project.
+   - **Projects**: every git repo under `~/Dev` (2 levels), busiest first. A row (54 px, 72 px
+     with cache info) shows the repo's favicon (18 px, else a letter badge), name, status mark,
+     cache time or age; the path and "N sessions"; and a cache line ("cache 41m · until 00:41",
+     "cache expired 2d ago", "working · cache refreshing").
+2. **Workstreams column** (560 px, `#19191db0`): "Workstreams <project>" heading with "+".
+   One row per worktree (main first): status mark, name, "+ agent", cache time; the task; a
+   stage badge (new / active / review / merged) with branch and ±dirty ↑ahead ↓behind; under it
+   one line per live Claude session with its cache text. Below: **History**, every past Claude
+   session of the project (title, workstream, prompts, cost, age, resume / log).
+3. **Work column** (`#1c1c1fc2`):
+   - a 72 px strip, two rows: segmented views *Overview · Agent n · Terminal n · Review ·
+     Changes · Files*, a 44 px cache bar with short text, a "VS Code ↗" button; second row: the
+     current view's agent or terminal tabs (title, cache, ×, +), or the workstream's name,
+     branch and task.
+   - a stack showing the chosen view. Overview: name, branch, path, task, ports, buttons
+     (Start Claude, Open terminal, Review, Set up, VS Code), the newest handoff note, discovered
+     scripts (▶ runs one in a terminal), the workstream's history, the README.
+     Review: branch vs base with file list, commits and a diff (Menlo 12, green/red line tints);
+     click a line to comment; buttons to send all comments to the agent, ask a reviewer agent,
+     merge, push + PR, finish.
+
+## How it behaves
+
+- Status marks: working = spinning yellow `#ffd60a`; blocked or asking = orange "!" `#ff9f0a`;
+  done = green dot `#32d74b`; idle = hollow ring.
+- Cache colors: live yellow, warm blue `#0a84ff`, under 5 min (1 h TTL) or 1 min (5 min TTL)
+  orange, cold and new grey. Times tick every second while one is close to expiry.
+- Clicking a project switches all three columns (its space, its first agent; "Nothing open in
+  <project>" with start buttons when it has no terminals). Clicking a workstream opens Overview.
+- "+" asks a name and a task: creates `<repo>.worktrees/<name>` on `feat/<name>`, copies
+  `.worktreeinclude` files (else .env files), runs the install command it finds in a terminal,
+  starts Claude with the task as first message.
+- ⌘J jumps to the first "Needs you" agent. The Dock badge counts blocked and asking agents.
+  An idle agent with 20k+ tokens gets a toast before its cache expires (click focuses it).
+- Right-click on any project, workstream, agent tab, terminal tab or terminal opens a menu
+  (copy/paste, rename, close; Start Claude, terminal, VS Code, Finder, copy path/branch; review,
+  merge, PR, handoff, finish, remove worktree).
+- Linked worktrees get 10 ports (`PQMUX_PORT_BASE`, `PORT`) and `COMPOSE_PROJECT_NAME` in the
+  terminals the layout opens.
+
+## Built from
+
+- Layout `layouts/pqmultiplexer.json`: row → nav column (brand + projects blocks), features
+  column (spacer + features), work column (sessions block 72 px + stack `view` with children
+  `overview`, `review`, `agent` (`{agent:"focused"}`), `terminal` (`{terminal}` set at runtime
+  with `layout.set`), `noagent`, `noterm`, `changes` (`pq-changes`, bare), `noproject`, `files`
+  (`pq-files`, bare)). Root `terminal_menu: "pqmultiplexer"`.
+- One mod, `mods/pqmultiplexer`, in every block; `props.panel` picks its role: brand, spacer,
+  projects, features, sessions, overview, review, empty-agent, empty-terminal, empty-project; a
+  popup copy without a panel is the right-click menu.
+- `pq-files` / `pq-changes`: `mod.clone` of Herdr's Files and Changes with `location()` returning
+  `shared("pqmux.ws").path` when set (install.sh does it).
+- Shared state: `pqmux.roots`, `pqmux.project`, `pqmux.ws` (selected workstream), `pqmux.view`,
+  `pqmux.sessions` (cache info per terminal), `pqmux.term`, `pqmux.pending`, `pqmux.agentlike`.
+- herdr: `agents`, `panes`, `spaces`, `focused`, `layout`, `run` (`space.*`, `tab.*`,
+  `pane.split`, `pane.close`, `agent.focus`, `layout.select`, `layout.set`, `terminal.*`),
+  `openOverlay`, `notify`, `setBadge`, `nextCommand`, `exec`, `TextView.markdown`.
+- Programs: `pqmultiplexer.py` (python3; git, `herdr-core ls/get`, Claude Code transcripts in
+  `~/.claude`), `~/.local/bin/pqmux-history`, `herdr-core send`, `git`, `gh`, `open`, `pbcopy`.
+  Agents start with `~/.local/bin/sclaude` if present, else `claude`.
+
+## Watch out
+
+- The mod runs programs (`exec`, `hc`), reads `~/.claude` transcripts and session files, and
+  writes `<repo>/.git/pqmux/` (history registry, handoffs, workstream notes). It reaches no
+  network itself (`gh pr create` only when you press Push + PR).
+- Cache expiry is computed from the transcript: last API response + TTL (1 h or 5 min, read from
+  `usage.cache_creation`). A Claude session is matched to a terminal through `herdr-core get`'s
+  foreground pid and `~/.claude/sessions/<pid>.json`.
+- A project is found from the session's newest working folders inside `~/Dev` (Claude follows
+  `cd`). Roots, depth and branch prefix: `~/.config/herdr-app/pqmultiplexer.json`.
+- Herdr can drop the `terminal` block when its terminal ends; the mod puts it back.
+- Edits through a symlinked mod folder aren't noticed: switch layouts to reload.
+- macOS only (paths, `open`, `pbcopy`, Dock badge).
+
+## Done when
+
+- Projects lists your repos with icons; clicking one switches the middle and right columns.
+- A running Claude shows its cache countdown in all three columns, and "live" while working.
+- "+" with a name and task creates the worktree, starts Claude with the task, runs install.
+- Review shows a workstream's diff; a comment sent arrives in that workstream's agent.
+- ⌘J focuses an agent that is waiting for permission.
+- Files and Changes show the selected workstream's folder, not the home folder.

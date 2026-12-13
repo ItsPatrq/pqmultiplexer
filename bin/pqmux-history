@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""pqmux-history: every Claude Code session a project ever had, for people and agents.
+
+  pqmux-history [--root DIR] [--json] list [WORDS...]   past sessions, newest first (WORDS: search)
+  pqmux-history [--root DIR] show ID [--full]           one conversation, readable (ID: prefix ok)
+  pqmux-history [--root DIR] path                       where the registry lives
+  pqmux-history [--root DIR] refresh                    update the registry, print counts
+  pqmux-history --all list WORDS...                     search every project's registry under ~/Dev
+  pqmux-history [--root DIR] handoffs [--json]          handoff notes, newest first
+  pqmux-history [--root DIR] handoff-path               a new file name for a handoff note you write
+  pqmux-history hook                                    SessionStart hook: JSON with the project's
+                                                        recent sessions and this workstream's newest
+                                                        handoff as context (silent outside a repo)
+  pqmux-history handoff                                 SessionEnd / PreCompact hook: writes an automatic
+                                                        handoff note (prompts, last reply, git state)
+
+Handoff notes live in <repo>/.git/pqmux/handoffs/<workstream>-<YYYYmmdd-HHMM>[-<session>.auto].md.
+Agent-written ones (the handoff skill) have no ".auto"; the next session in the same workstream
+gets the newest one at start.
+
+The project is the git repo of DIR (default: the current folder); worktrees count as the
+project. The registry is <repo>/.git/pqmux/sessions.json, one entry per session, and a readable
+copy of each conversation in <repo>/.git/pqmux/sessions/<id>.md (kept when Claude Code later
+deletes old transcripts). It lives in .git, so git never commits it, and agents in any worktree
+can read it. Every command refreshes it first (only changed transcripts are re-read).
+
+Search WORDS match the title, first prompt, branch, workstream and the conversation text.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HOME = str(Path.home())
+CLAUDE = Path(HOME) / ".claude" / "projects"
+VERSION = 2
+
+
+def enc(p):
+    return re.sub(r"[^A-Za-z0-9]", "-", p)
+
+
+def within(p, base):
+    return bool(p) and (p == base or p.startswith(base + "/"))
+
+
+def git(*args, cwd):
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def project_of(folder):
+    """(main checkout, common git dir) for the repo holding folder."""
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=folder)
+    if not common:
+        sys.exit(f"pqmux-history: {folder} is not inside a git repo")
+    main = str(Path(common).parent) if common.endswith("/.git") else git("rev-parse", "--show-toplevel", cwd=folder)
+    return main, common
+
+
+def ts(s):
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def text_of(content):
+    """(text, tool lines) of a message's content."""
+    if isinstance(content, str):
+        return content, []
+    texts, tools = [], []
+    for b in content or []:
+        if not isinstance(b, dict):
+            continue
+        if b.get("type") == "text":
+            texts.append(b.get("text", ""))
+        elif b.get("type") == "tool_use":
+            inp = b.get("input") or {}
+            arg = inp.get("command") or inp.get("file_path") or inp.get("pattern") or inp.get("description") or inp.get("url") or ""
+            tools.append(f"{b.get('name')}: {str(arg).splitlines()[0][:160] if arg else ''}".rstrip(": "))
+    return "\n".join(t for t in texts if t), tools
+
+
+def noise(text):
+    t = text.lstrip()
+    return not t or t.startswith(("<local-command", "<command-name>/clear", "<system-reminder>", "Caveat:")) \
+        or "<local-command-stdout>" in t[:40]
+
+
+def read(path, roots):
+    """Session facts and a readable conversation, or None if it never touched the project."""
+    meta = {"id": path.stem, "transcript": str(path), "title": None, "summary": None, "first_prompt": None,
+            "started": None, "last_active": None, "cwds": [], "branches": [], "prompts": 0, "replies": 0,
+            "models": [], "cost_usd": None, "lines_added": None, "lines_removed": None}
+    md, touched = [], False
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    with fh:
+        for raw in fh:
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                continue
+            t = d.get("type")
+            if t == "ai-title" and not meta["title"]:
+                meta["title"] = d.get("aiTitle")
+            elif t == "custom-title":
+                meta["title"] = d.get("customTitle") or meta["title"]
+            elif t == "summary":
+                meta["summary"] = d.get("summary")
+            elif t == "cost-state":
+                meta["cost_usd"] = d.get("totalCostUSD")
+                meta["lines_added"], meta["lines_removed"] = d.get("totalLinesAdded"), d.get("totalLinesRemoved")
+            if t not in ("user", "assistant") or d.get("isSidechain") or d.get("isMeta"):
+                continue
+            cwd, br, when = d.get("cwd"), d.get("gitBranch"), ts(d.get("timestamp"))
+            if cwd and any(within(cwd, r) for r in roots):
+                touched = True
+            if cwd and cwd not in meta["cwds"]:
+                meta["cwds"].append(cwd)
+            if br and br != "HEAD" and br not in meta["branches"]:
+                meta["branches"].append(br)
+            if when:
+                meta["started"] = meta["started"] or when
+                meta["last_active"] = when
+            msg = d.get("message") or {}
+            text, tools = text_of(msg.get("content"))
+            stamp = datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M") if when else ""
+            if t == "user":
+                if isinstance(msg.get("content"), list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in msg["content"]):
+                    continue
+                if noise(text):
+                    continue
+                cmdm = re.search(r"<command-name>(/[^<]+)</command-name>", text)
+                if cmdm:  # a slash command: one line, not a prompt
+                    args = re.search(r"<command-args>([^<]*)</command-args>", text)
+                    md.append(f"- `{cmdm.group(1)}{(' ' + args.group(1).strip()) if args and args.group(1).strip() else ''}`")
+                    continue
+                meta["prompts"] += 1
+                meta["first_prompt"] = meta["first_prompt"] or text.strip()[:400]
+                md.append(f"\n## You · {stamp}\n\n{text.strip()}\n")
+            else:
+                m = msg.get("model")
+                if m and m != "<synthetic>" and m not in meta["models"]:
+                    meta["models"].append(m)
+                if text.strip():
+                    meta["replies"] += 1
+                    md.append(f"\n## Claude · {stamp}\n\n{text.strip()}\n")
+                for line in tools:
+                    md.append(f"- → {line}")
+    if not touched:
+        return None, None
+    return meta, md
+
+
+def workstream(meta, main, root_wt):
+    for c in reversed(meta["cwds"]):
+        if within(c, root_wt):
+            return c[len(root_wt) + 1:].split("/")[0]
+        if within(c, main):
+            return "main"
+    return None
+
+
+def refresh(main, common):
+    store = Path(common) / "pqmux"
+    (store / "sessions").mkdir(parents=True, exist_ok=True)
+    reg_path = store / "sessions.json"
+    try:
+        reg = json.loads(reg_path.read_text())
+    except (OSError, ValueError):
+        reg = {}
+    sessions = {s["id"]: s for s in reg.get("sessions", [])}
+    seen = reg.get("seen", {}) if reg.get("version") == VERSION else {}  # transcript path -> [mtime, size] already read (touched or not)
+    wt = main + ".worktrees"
+    roots = [main, wt]
+    # transcript folders: the project's, its worktrees', and the parents a session may cd in from
+    prefixes = (enc(main), enc(wt))
+    parents = {enc(HOME), enc(str(Path(main).parent))}
+    dirs = [p for p in CLAUDE.iterdir() if p.is_dir() and (p.name.startswith(prefixes) or p.name in parents)] if CLAUDE.exists() else []
+    changed = 0
+    live = set()
+    for f in (Path(HOME) / ".claude" / "sessions").glob("*.json"):
+        try:
+            live.add(json.loads(f.read_text()).get("sessionId"))
+        except (OSError, ValueError):
+            pass
+    for d in dirs:
+        for f in d.glob("*.jsonl"):
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            key = [int(st.st_mtime), st.st_size]
+            if seen.get(str(f)) == key:
+                continue
+            seen[str(f)] = key
+            meta, md = read(f, roots)
+            if not meta:
+                continue
+            meta["workstream"] = workstream(meta, main, wt)
+            meta["log"] = str(store / "sessions" / f"{meta['id']}.md")
+            prev = sessions.get(meta["id"], {})
+            meta["notes"] = prev.get("notes")  # free text agents/people may add; kept
+            sessions[meta["id"]] = meta
+            head = [f"# {meta['title'] or meta['first_prompt'] or meta['id']}", "",
+                    f"- session: `{meta['id']}`", f"- workstream: {meta['workstream'] or '-'} · branches: {', '.join(meta['branches']) or '-'}",
+                    f"- folders: {', '.join(meta['cwds'])}", f"- models: {', '.join(meta['models']) or '-'}"]
+            if meta["summary"]:
+                head.append(f"- summary: {meta['summary']}")
+            Path(meta["log"]).write_text("\n".join(head) + "\n" + "\n".join(md) + "\n")
+            changed += 1
+    for s in sessions.values():
+        s["transcript_exists"] = os.path.exists(s["transcript"])
+        s["live"] = s["id"] in live
+    out = {"version": VERSION, "project": main, "updated": time.time(),
+           "sessions": sorted(sessions.values(), key=lambda s: s.get("last_active") or 0, reverse=True), "seen": seen}
+    if changed or not reg_path.exists() or any(s.get("live") != prev_live for s, prev_live in
+                                               ((s, {x["id"]: x.get("live") for x in reg.get("sessions", [])}.get(s["id"])) for s in sessions.values())):
+        tmp = reg_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out, indent=1))
+        tmp.replace(reg_path)
+    return out, changed, reg_path
+
+
+def when(t):
+    return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M") if t else "?"
+
+
+# ------------------------------------------------------------------ handoffs
+def repo_of(folder):
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=folder)
+    if not common:
+        return None, None
+    main_dir = str(Path(common).parent) if common.endswith("/.git") else git("rev-parse", "--show-toplevel", cwd=folder)
+    return main_dir, common
+
+
+def ws_of(folder, main_dir):
+    top = git("rev-parse", "--show-toplevel", cwd=folder) or folder
+    return "main" if top == main_dir else Path(top).name
+
+
+def handoff_dir(common):
+    d = Path(common) / "pqmux" / "handoffs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def handoff_list(common):
+    d = Path(common) / "pqmux" / "handoffs"
+    out = []
+    for f in d.glob("*.md") if d.is_dir() else []:
+        m = re.match(r"(.+)-(\d{8}-\d{4})(?:-([0-9a-f]{8}))?(\.auto)?$", f.stem)
+        if m:
+            out.append({"path": str(f), "workstream": m.group(1), "stamp": m.group(2), "session": m.group(3),
+                        "auto": bool(m.group(4)), "mtime": f.stat().st_mtime})
+    return sorted(out, key=lambda h: -h["mtime"])
+
+
+def best_handoff(common, ws, skip_session=None):
+    """Newest note for a workstream; an agent-written one wins unless an automatic one is 10+ min newer."""
+    hs = [h for h in handoff_list(common) if h["workstream"] == ws and not (skip_session and h["session"] == skip_session[:8])]
+    if not hs:
+        return None
+    manual = next((h for h in hs if not h["auto"]), None)
+    return manual if manual and manual["mtime"] >= hs[0]["mtime"] - 600 else hs[0]
+
+
+def write_auto_handoff(payload):
+    folder = payload.get("cwd") or os.getcwd()
+    main_dir, common = repo_of(folder)
+    tx = payload.get("transcript_path")
+    if not main_dir or not tx or not Path(tx).exists():
+        return
+    meta, md = read(Path(tx), [main_dir, main_dir + ".worktrees"])
+    if not meta or not meta["prompts"]:
+        return
+    ws = ws_of(folder, main_dir)
+    prompts = [b for b in md if b.startswith("\n## You")]
+    replies = [b for b in md if b.startswith("\n## Claude")]
+    since = datetime.fromtimestamp(meta["started"]).isoformat() if meta.get("started") else None
+    commits = git("log", "--oneline", f"--since={since}", "-15", cwd=folder) if since else ""
+    status = git("status", "--short", cwd=folder)
+    branch = git("branch", "--show-current", cwd=folder)
+    sid = (payload.get("session_id") or meta["id"])[:8]
+    lines = [f"# Handoff (automatic) · {ws} · {datetime.now().strftime('%Y-%m-%d %H:%M')}", "",
+             f"Session {payload.get('session_id') or meta['id']} ({payload.get('hook_event_name') or 'end'}), "
+             f"branch {branch or '?'}, {meta['prompts']} prompts. Title: {meta.get('title') or '-'}.",
+             "Written by pqmux-history from the transcript; it records what happened, not why. "
+             "Read the full log with: pqmux-history show " + sid, "", "## Last requests"]
+    for b in prompts[-4:]:
+        body = b.split("\n", 3)[-1].strip()
+        lines.append("- " + " ".join(body.split())[:300])
+    if replies:
+        lines += ["", "## Last reply", "", replies[-1].split("\n", 3)[-1].strip()[:2500]]
+    lines += ["", "## Commits during the session", "", commits or "(none)", "",
+              "## Uncommitted changes", "", ("\n".join(status.splitlines()[:40]) or "(clean)")]
+    name = f"{ws}-{datetime.now().strftime('%Y%m%d-%H%M')}-{sid}.auto.md"
+    (handoff_dir(common) / name).write_text("\n".join(lines) + "\n")
+
+
+def hook():
+    """Claude Code SessionStart hook: tell every new session this project's history exists."""
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        payload = {}
+    folder = payload.get("cwd") or os.getcwd()
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=folder)
+    if not common:
+        return
+    main_dir = str(Path(common).parent) if common.endswith("/.git") else git("rev-parse", "--show-toplevel", cwd=folder)
+    try:
+        reg, _, path = refresh(main_dir, common)
+    except Exception as e:  # never block a session start
+        print(json.dumps({"systemMessage": f"pqmux-history: {e}"}))
+        return
+    me = payload.get("session_id")
+    past = [s for s in reg["sessions"] if s["id"] != me]
+    lines = [f"This project ({Path(main_dir).name}) has {len(past)} earlier Claude Code sessions, recorded by pqmux-history "
+             f"(registry {path}; readable logs in {Path(path).parent}/sessions/<id>.md)."]
+    if past:
+        lines.append("Most recent:")
+        for s in past[:12]:
+            title = s.get("title") or ((s.get("first_prompt") or "").splitlines() or [""])[0][:80] if (s.get("title") or s.get("first_prompt")) else "(untitled)"
+            lines.append(f"- {s['id'][:8]} · {when(s.get('last_active'))} · {s.get('workstream') or '-'} · "
+                         f"{s.get('prompts', 0)} prompts{' · LIVE elsewhere' if s.get('live') else ''} · {title}")
+        lines.append("Before non-trivial work here, and whenever the person refers to earlier work or decisions, search these "
+                     "sessions first: `pqmux-history list <words>` then `pqmux-history show <id>` (see the project-history skill). "
+                     "Prefer the newest session on a topic, check the current code, and name the session you relied on.")
+    h = best_handoff(common, ws_of(folder, main_dir), me)
+    if h:
+        try:
+            body = Path(h["path"]).read_text()[:5000]
+        except OSError:
+            body = ""
+        lines += ["", f"Newest handoff note for this workstream ({h['path']}, {when(h['mtime'])}"
+                  f"{', automatic' if h['auto'] else ', written by an agent'}). Treat it as a starting point, check the code:",
+                  "<handoff>", body.strip(), "</handoff>"]
+    lines.append("Before you stop after substantial work, or when the person says they are done, write a handoff note "
+                 "with the handoff skill (decisions and why, what failed, next steps).")
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n".join(lines)}}))
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["hook"]:
+        hook()
+        return
+    if a[:1] == ["handoff"]:
+        try:
+            write_auto_handoff(json.load(sys.stdin))
+        except Exception:  # never block a session end
+            pass
+        return
+    if a[:1] == ["--all"]:
+        return search_all(a[1:])
+    root, as_json = os.getcwd(), False
+    while a and a[0].startswith("--"):
+        if a[0] == "--root" and len(a) > 1:
+            root, a = a[1], a[2:]
+        elif a[0] == "--json":
+            as_json, a = True, a[1:]
+        elif a[0] in ("--help", "-h"):
+            print(__doc__); return
+        else:
+            break
+    cmd, rest = (a[0], a[1:]) if a else ("list", [])
+    main_dir, common = project_of(root)
+    reg, changed, path = refresh(main_dir, common)
+    ss = reg["sessions"]
+    if cmd == "path":
+        print(path)
+    elif cmd == "handoff-path":
+        print(handoff_dir(common) / f"{ws_of(root, main_dir)}-{datetime.now().strftime('%Y%m%d-%H%M')}.md")
+    elif cmd == "handoffs":
+        hs = handoff_list(common)
+        if as_json:
+            print(json.dumps(hs, indent=1)); return
+        for h in hs:
+            print(f"{when(h['mtime'])}  {h['workstream'][:20]:<20}  {'auto ' if h['auto'] else 'agent'}  {h['path']}")
+        if not hs:
+            print("no handoff notes yet")
+    elif cmd == "refresh":
+        print(f"{path}: {len(ss)} sessions ({changed} updated)")
+    elif cmd == "list":
+        words = [w.lower() for w in rest]
+        if words:
+            def hay(s):
+                try:
+                    body = Path(s["log"]).read_text().lower()
+                except OSError:
+                    body = ""
+                return " ".join(str(s.get(k) or "") for k in ("title", "first_prompt", "summary", "workstream", "notes")).lower() \
+                    + " " + " ".join(s.get("branches") or []).lower() + " " + body
+            ss = [s for s in ss if all(w in hay(s) for w in words)]
+        if as_json:
+            print(json.dumps([{k: v for k, v in s.items()} for s in ss], indent=1))
+            return
+        if not ss:
+            print("no sessions" + (" match" if words else "")); return
+        for s in ss:
+            title = s.get("title") or ((s.get("first_prompt") or "").splitlines() or [""])[0][:70] or "(untitled)"
+            print(f"{s['id'][:8]}  {when(s.get('last_active'))}  {(s.get('workstream') or '-')[:18]:<18}  "
+                  f"{s.get('prompts', 0):>3} prompts  {'LIVE ' if s.get('live') else ''}{title}")
+        print(f"\n{len(ss)} sessions · read one: pqmux-history show <id> · registry: {path}")
+    elif cmd == "show" and rest:
+        hits = [s for s in reg["sessions"] if s["id"].startswith(rest[0])]
+        if len(hits) != 1:
+            sys.exit(f"pqmux-history: {len(hits)} sessions match {rest[0]!r}")
+        s = hits[0]
+        if as_json:
+            print(json.dumps(s, indent=1)); return
+        if "--full" in rest and s.get("transcript_exists"):
+            print(Path(s["transcript"]).read_text()); return
+        try:
+            print(Path(s["log"]).read_text())
+        except OSError:
+            sys.exit("pqmux-history: no log for that session")
+    else:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+
+
+def search_all(a):
+    """--all list WORDS: every registry under the project roots (no refresh: fast)."""
+    words = [w.lower() for w in (a[1:] if a[:1] == ["list"] else a)]
+    roots = [os.path.expanduser("~/Dev")]
+    found = 0
+    for r in roots:
+        for reg in sorted(Path(r).glob("*/.git/pqmux/sessions.json")) + sorted(Path(r).glob("*/*/.git/pqmux/sessions.json")):
+            try:
+                ss = json.loads(reg.read_text()).get("sessions", [])
+            except (OSError, ValueError):
+                continue
+            proj = reg.parent.parent.parent.name
+            for s in ss:
+                try:
+                    body = Path(s["log"]).read_text().lower() if words else ""
+                except OSError:
+                    body = ""
+                hay = " ".join(str(s.get(k) or "") for k in ("title", "first_prompt", "summary", "workstream")).lower() + " " + body
+                if all(w in hay for w in words):
+                    found += 1
+                    title = s.get("title") or ((s.get("first_prompt") or "").splitlines() or ["(untitled)"])[0][:60]
+                    print(f"{proj[:18]:<18}  {s['id'][:8]}  {when(s.get('last_active'))}  {title}")
+    print(f"\n{found} sessions · read one: pqmux-history --root ~/Dev/<project> show <id>")
+
+
+if __name__ == "__main__":
+    main()

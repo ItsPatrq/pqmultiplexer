@@ -1,0 +1,99 @@
+# PqMultiplexer
+
+A layout and panel mod for the [Herdr](https://herdr.dev) desktop app (macOS), built around
+Claude Code: **Projects | Workstreams | Overview / Agent / Terminal / Review / Changes / Files**,
+with prompt-cache expiry everywhere, a "needs you" queue, review-and-comment, per-project session
+history and handoff notes for the next agent. See [RECIPE.md](RECIPE.md) for what it looks like
+and does.
+
+- Project = a git repo under `~/Dev` (configurable).
+- Workstream = a git worktree at `<repo>.worktrees/<name>` on branch `feat/<name>` (the main
+  checkout is `main`); one app tab.
+- Agent tabs = Claude Code sessions in the workstream, each with a prompt-cache timer. Started
+  with `~/.local/bin/sclaude` when you have such a sandbox wrapper, else `claude`.
+- Terminal tabs = plain shells in the workstream.
+
+## Install
+
+Needs Herdr.app, Claude Code, git and python3 (macOS's is fine); `gh` for PRs.
+
+```sh
+git clone https://github.com/ItsPatrq/pqmultiplexer && cd pqmultiplexer
+./install.sh --claude        # without --claude: no skills/hooks in ~/.claude
+herdr-app do layout.switch --name pqmultiplexer
+```
+
+`install.sh` copies `layouts/`, `mods/pqmultiplexer`, `themes/pqglass.json` into
+`~/.config/herdr-app`, builds `pq-files` / `pq-changes` from Herdr's own Files and Changes (so
+they follow the selected workstream), installs `bin/pqmux-history` to `~/.local/bin`, binds ⌘J,
+and with `--claude` adds the `project-history` and `handoff` skills plus SessionStart /
+SessionEnd / PreCompact hooks to `~/.claude/settings.json` (backup kept). It never overwrites
+your files unless you pass `--force`. `--link` symlinks the mod for development.
+
+Settings (optional), `~/.config/herdr-app/pqmultiplexer.json`:
+`{"roots": ["~/Dev"], "scan_depth": 2, "branch_prefix": "feat/", "default_ttl": 300}`.
+
+## Files
+
+- `layouts/pqmultiplexer.json` – the layout; `themes/pqglass.json` – the theme.
+- `mods/pqmultiplexer/main.js` – every panel (`props.panel`) and the right-click menu.
+- `mods/pqmultiplexer/pqmultiplexer.py` – data helper (projects, workstreams, sessions and cache
+  timers, worktree create/remove, review diffs). Prints JSON.
+- `bin/pqmux-history` – the session registry and handoff notes (CLI and Claude Code hooks).
+- `claude/skills/` – `project-history` and `handoff` skills for agents.
+
+## Session history
+
+`pqmux-history` (copied to `~/.local/bin`; rerun install.sh after edits, since a symlink into the repo may be unreadable for sandboxed agents) records every Claude Code session of a project in
+`<repo>/.git/pqmux/sessions.json`, with a readable copy of each conversation in
+`<repo>/.git/pqmux/sessions/<id>.md`. Agents find it through the `project-history` skill
+(`~/.claude/skills/project-history/SKILL.md`). Run `pqmux-history --help`.
+
+Note: the app does not notice edits made through the mod symlink. Reload with
+`herdr-app do layout.switch --name main && herdr-app do layout.switch --name pqmultiplexer`.
+
+## Making sure every agent uses the history
+
+A SessionStart hook in `~/.claude/settings.json` runs `pqmux-history hook` in every Claude Code
+session (startup, resume, clear, compact). Inside a git repo it adds the project's recent
+sessions and how to search them to the session's context; elsewhere it prints nothing.
+
+## Workflow
+
+- **New workstream** (+ in Workstreams): a name and a task. Creates the worktree on
+  `feat/<name>`, copies the files listed in `.worktreeinclude` (else `.env`, `.env.local`,
+  `.envrc`), runs the install command it finds (pnpm/npm/yarn/bun/uv/poetry/...) in a terminal,
+  and starts Claude with the task as its first message. The task is kept in
+  `.git/pqmux/workstreams.json` and shown on the row and in Overview.
+- **Stages** on workstream rows: new (no commits), active (uncommitted changes), review
+  (committed, not merged), merged. Merged workstreams offer Finish (remove worktree, delete branch).
+- **Review** view: the branch against its base (from the fork point, uncommitted and new files
+  included). Click a line to comment; "Send N comments to agent" types them all as one message into
+  the workstream's agent (`hc send`). Also: ask a fresh agent to review (read-only prompt), merge
+  into the base in a terminal, push and open a PR.
+- **Needs you** (top of Projects): agents waiting for permission, asking a question (their last
+  message ends with "?" or uses AskUserQuestion), finished, or idle with the cache about to expire.
+  cmd-j jumps to the first. The Dock badge counts the first two kinds. An idle agent with 20k+
+  tokens of context gets a toast 5 min (1 h cache) or 1 min (5 min cache) before expiry.
+- **Ports**: each linked worktree gets 10 ports from 4100-8990 (stable per path):
+  `PQMUX_PORT_BASE`, `PORT`, and `COMPOSE_PROJECT_NAME=<repo>-<worktree>` in its agents (set by
+  sclaude) and terminals (set by the mod).
+- **Handoffs**: `pqmux-history handoff` (SessionEnd and PreCompact hooks) writes an automatic note:
+  last requests, last reply, commits, uncommitted files. The `handoff` skill (`/handoff`) has the
+  agent write decisions, failures and next steps. The SessionStart hook gives the next session in
+  the same workstream the newest note. Overview shows it with "Ask agent for a handoff".
+- **Search all projects**: `pqmux-history --all list <words>`.
+
+## Other pieces
+
+- Overview view (click a workstream): README, discovered scripts (package.json, Makefile,
+  justfile, Taskfile, pyproject, deno, cargo, go, compose, scripts/ and bin/) with ▶ Run in a new
+  terminal, the workstream's past sessions.
+- Right-click menus: this mod is the layout's `terminal_menu`, and panel rows/tabs open the same
+  menu (`props.menu`: project, workstream, agent, terminal).
+- Project icons: the best favicon/apple-touch-icon/logo within 4 levels of the repo, cached
+  (ICO converted to PNG) in `~/.config/herdr-app/cache/pqmux-icons/` (re-checked every 6 h).
+
+## License
+
+MIT
