@@ -369,22 +369,23 @@ function untilText(ts) {
   if (m >= 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
   return `${m}m`;
 }
-function usageMeters(t) {
+// rows for the Projects panel: one bar per window, full width
+function usageRows(t) {
   const u = shared("pqmux.usage");
-  if (!u) return null;
+  if (!u) return [];
   const one = (id, label, pct, reset, name) => {
     if (pct == null) return null;
     const p = Math.max(0, Math.min(100, pct));
     const col = p >= 90 ? t.blocked : p >= 70 ? t.working : t.done;
-    return h_flex().id(id).flex_none().gap(5).items_center()
+    return h_flex().id(id).h(22).px(8).gap(8).flex_none().items_center()
       .tooltip(`Claude ${name} limit: ${Math.round(p)}% used, resets in ${untilText(reset)}`)
-      .child(div().text_size(11.5).font_medium().text_color(t.muted).child(label))
-      .child(div().w(56).h(6).rounded(3).bg(t.raised).child(div().h_full().rounded(3).bg(col).w(Math.max(2, Math.round(56 * p / 100)))))
-      .child(div().text_size(11.5).font_medium().text_color(col).child(`${Math.round(p)}%`))
-      .child(div().text_size(11).text_color(t.dim).child(untilText(reset)));
+      .child(div().w(18).text_size(12).font_medium().text_color(t.muted).child(label))
+      .child(div().flex_1())
+      .child(div().w(110).h(6).rounded(3).bg(t.raised).child(div().h_full().rounded(3).bg(col).w(Math.max(2, Math.round(110 * p / 100)))))
+      .child(div().w(34).text_size(12).font_medium().text_color(col).child(`${Math.round(p)}%`))
+      .child(div().w(52).text_size(11.5).text_color(t.dim).child(untilText(reset)));
   };
-  const items = [one("cp-u5", "5h", u.five_pct, u.five_reset, "5-hour"), one("cp-u7", "7d", u.week_pct, u.week_reset, "weekly")].filter(Boolean);
-  return items.length ? h_flex().flex_none().gap(14).items_center().children(items) : null;
+  return [one("cp-u5", "5h", u.five_pct, u.five_reset, "5-hour"), one("cp-u7", "7d", u.week_pct, u.week_reset, "weekly")].filter(Boolean);
 }
 const mainOf = (ws) => ({ root: ws.root, name: "main", path: ws.root, branch: ws.base, main: true });
 
@@ -926,7 +927,11 @@ export default class PqMultiplexer extends View {
         .child(div().pl(20).truncate().text_size(11).text_color(col).child(q.why));
     });
 
+    const usage = usageRows(t);
     return v_flex().size_full().min_h(0).text_size(13)
+      .when(usage.length > 0, (el) => el
+        .child(this.heading(t, "Claude plan", div().text_color(t.dim).opacity(0.8).child("usage · resets in")))
+        .child(v_flex().px(6).pb(8).gap(2).children(usage)))
       .when(needs.length > 0, (el) => el
         .child(this.heading(t, "Needs you", div().text_color(t.dim).opacity(0.8).tooltip("⌘J jumps to the first").child(`${needs.length} · ⌘J`)))
         .child(v_flex().px(6).pb(6).gap(1).children(needs)))
@@ -1488,8 +1493,6 @@ export default class PqMultiplexer extends View {
         .child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.raised)
           .child(seg("overview", "Overview")).child(seg("agent", "Agent", tp.agents.length)).child(seg("terminal", "Terminal", tp.shells.length))
           .child(seg("review", "Review")).child(seg("changes", "Changes")).child(seg("files", "Files")))
-        .child(div().w(10))
-        .child(usageMeters(t) || div())
         .child(div().flex_1())
         .child(summary)
         .child(vscode))
