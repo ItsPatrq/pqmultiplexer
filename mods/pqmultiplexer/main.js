@@ -361,6 +361,31 @@ function ctxBar(t, s, w, id) {
     .child(div().w(w).h(6).rounded(3).bg(t.raised).child(div().h_full().rounded(3).bg(col).w(Math.max(2, Math.round(w * pct / 100)))))
     .child(div().text_size(11.5).font_medium().text_color(col).child(`${Math.round(pct)}%`));
 }
+// subscription usage (5-hour and 7-day windows) as bars, from Claude Code's status line
+function untilText(ts) {
+  if (!ts) return "";
+  const m = Math.max(0, Math.round((ts - Date.now() / 1000) / 60));
+  if (m >= 1440) return `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`;
+  if (m >= 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  return `${m}m`;
+}
+function usageMeters(t) {
+  const u = shared("pqmux.usage");
+  if (!u) return null;
+  const one = (id, label, pct, reset, name) => {
+    if (pct == null) return null;
+    const p = Math.max(0, Math.min(100, pct));
+    const col = p >= 90 ? t.blocked : p >= 70 ? t.working : t.done;
+    return h_flex().id(id).flex_none().gap(5).items_center()
+      .tooltip(`Claude ${name} limit: ${Math.round(p)}% used, resets in ${untilText(reset)}`)
+      .child(div().text_size(11.5).font_medium().text_color(t.muted).child(label))
+      .child(div().w(56).h(6).rounded(3).bg(t.raised).child(div().h_full().rounded(3).bg(col).w(Math.max(2, Math.round(56 * p / 100)))))
+      .child(div().text_size(11.5).font_medium().text_color(col).child(`${Math.round(p)}%`))
+      .child(div().text_size(11).text_color(t.dim).child(untilText(reset)));
+  };
+  const items = [one("cp-u5", "5h", u.five_pct, u.five_reset, "5-hour"), one("cp-u7", "7d", u.week_pct, u.week_reset, "weekly")].filter(Boolean);
+  return items.length ? h_flex().flex_none().gap(14).items_center().children(items) : null;
+}
 const mainOf = (ws) => ({ root: ws.root, name: "main", path: ws.root, branch: ws.base, main: true });
 
 // ---------------------------------------------------------------- talking to agents
@@ -855,25 +880,8 @@ export default class PqMultiplexer extends View {
       .text_size(11.5).font_medium().text_color(t.dim).child(title).when(Boolean(extra), (el) => el.child(extra));
   }
 
-  // title, and the account's 5 h / 7 d usage (from Claude Code's status line, see statusline.sh)
   renderBrand(t) {
-    const u = shared("pqmux.usage");
-    const now = Date.now() / 1000;
-    const left = (ts) => {
-      if (!ts) return "";
-      const m = Math.max(0, Math.round((ts - now) / 60));
-      return m >= 1440 ? `${Math.floor(m / 1440)}d${Math.floor((m % 1440) / 60) || ""}${m % 1440 >= 60 ? "h" : ""}` : m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? String(m % 60).padStart(2, "0") : ""}` : `${m}m`;
-    };
-    const col = (p) => (p >= 90 ? t.blocked : p >= 70 ? t.working : t.dim);
-    const chip = (label, pct, reset) => pct == null ? null : h_flex().gap(3).items_center()
-      .child(div().text_color(t.dim).child(label))
-      .child(div().font_medium().text_color(col(pct)).child(`${Math.round(pct)}%`))
-      .child(div().text_color(t.dim).opacity(0.8).child(left(reset)));
-    const chips = u ? [chip("5h", u.five_pct, u.five_reset), chip("7d", u.week_pct, u.week_reset)].filter(Boolean) : [];
-    return h_flex().id("cp-brand").size_full().pl(84).pr(12).gap(10).items_center()
-      .when(chips.length > 0, (el) => el.tooltip(`Claude usage limits: 5-hour window ${Math.round(u.five_pct ?? 0)}%, resets in ${left(u.five_reset)}; 7-day ${Math.round(u.week_pct ?? 0)}%, resets in ${left(u.week_reset)}`))
-      .child(div().flex_1().text_size(12.5).font_semibold().text_color(t.muted).child("PqMultiplexer"))
-      .children(chips.map((c) => c.text_size(11)));
+    return h_flex().size_full().pl(84).items_center().text_size(12.5).font_semibold().text_color(t.muted).child("PqMultiplexer");
   }
 
   renderProjects(t) {
@@ -1480,6 +1488,8 @@ export default class PqMultiplexer extends View {
         .child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.raised)
           .child(seg("overview", "Overview")).child(seg("agent", "Agent", tp.agents.length)).child(seg("terminal", "Terminal", tp.shells.length))
           .child(seg("review", "Review")).child(seg("changes", "Changes")).child(seg("files", "Files")))
+        .child(div().w(10))
+        .child(usageMeters(t) || div())
         .child(div().flex_1())
         .child(summary)
         .child(vscode))
