@@ -7,7 +7,7 @@
 // them as shared("pqmux.sessions"); the other panels read that.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
-import { agents, checking, closeOverlay, exec, focused, home, layout, nextCommand, notify, openOverlay, panes, props, run, setBadge, setShared, shared, spaces, theme, window } from "herdr";
+import { agents, checking, closeOverlay, exec, readTextFile, focused, home, layout, nextCommand, notify, openOverlay, panes, props, run, setBadge, setShared, shared, spaces, theme, window } from "herdr";
 
 // Homebrew's Python when present (Finder-launched apps don't get the shell's PATH), else macOS's
 let PY = "/opt/homebrew/bin/python3";
@@ -15,7 +15,10 @@ const helper = () => `${home()}/.config/herdr-app/mods/pqmultiplexer/pqmultiplex
 // Agents start with ~/.local/bin/sclaude (a sandbox wrapper) when it exists, else plain `claude`
 let AGENT = null;
 const claudeArgv = () => AGENT || [`${home()}/.local/bin/sclaude`];
+// settings (~/.config/herdr-app/pqmultiplexer.json): only_roots hides sessions outside the roots
+let ONLY_ROOTS = false;
 async function detectTools() {
+  try { ONLY_ROOTS = !!JSON.parse(await readTextFile(`${home()}/.config/herdr-app/pqmultiplexer.json`)).only_roots; } catch (e) {}
   const ok = async (p) => { try { return (await exec("/bin/test", ["-x", p])).code === 0; } catch (e) { return false; } };
   if (!(await ok(PY))) PY = "/usr/bin/python3";
   AGENT = (await ok(`${home()}/.local/bin/sclaude`)) ? [`${home()}/.local/bin/sclaude`] : ["claude"];
@@ -219,7 +222,7 @@ function liveSessions() {
     const work = (info[a.address]?.work_cwds || []).find((c) => projectOf(c, roots));
     const cwd = work || p?.cwd || info[a.address]?.cwd;
     return { a, pane: p, s: info[a.address], status: a.status, cwd };
-  });
+  }).filter((x) => !ONLY_ROOTS || projectOf(x.cwd, shared("pqmux.roots") || []));
 }
 
 

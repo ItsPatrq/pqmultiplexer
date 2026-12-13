@@ -6,6 +6,8 @@ with prompt-cache expiry everywhere, a "needs you" queue, review-and-comment, pe
 history and handoff notes for the next agent. See [RECIPE.md](RECIPE.md) for what it looks like
 and does.
 
+![PqMultiplexer](preview.png)
+
 - Project = a git repo under `~/Dev` (configurable).
 - Workstream = a git worktree at `<repo>.worktrees/<name>` on branch `feat/<name>` (the main
   checkout is `main`); one app tab.
@@ -31,7 +33,8 @@ SessionEnd / PreCompact hooks to `~/.claude/settings.json` (backup kept). It nev
 your files unless you pass `--force`. `--link` symlinks the mod for development.
 
 Settings (optional), `~/.config/herdr-app/pqmultiplexer.json`:
-`{"roots": ["~/Dev"], "scan_depth": 2, "branch_prefix": "feat/", "default_ttl": 300}`.
+`{"roots": ["~/Dev"], "scan_depth": 2, "branch_prefix": "feat/", "default_ttl": 300, "only_roots": false}`
+(`only_roots`: hide Claude sessions outside the roots, e.g. for screenshots).
 
 ## Files
 

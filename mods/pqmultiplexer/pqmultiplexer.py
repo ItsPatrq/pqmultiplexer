@@ -16,7 +16,8 @@ Workstream notes (task, start commit) live in <repo>/.git/pqmux/workstreams.json
 Ports: a linked worktree gets a block of 10 ports (same formula as ~/.local/bin/sclaude).
 
 Settings (optional): ~/.config/herdr-app/pqmultiplexer.json
-  {"roots": ["~/Dev"], "scan_depth": 2, "branch_prefix": "feat/", "default_ttl": 300}
+  {"roots": ["~/Dev"], "scan_depth": 2, "branch_prefix": "feat/", "default_ttl": 300,
+   "only_roots": false}   only_roots: hide Claude sessions outside the roots (for screenshots)
 
 Cache timer: every API call re-arms the prompt cache for its TTL (5 min or 1 h; read from
 usage.cache_creation in the session transcript). Expiry = last API response + TTL.
@@ -646,6 +647,9 @@ def sessions():
             "asks": bool(ti.get("asks")), "last_text": ti.get("last_text"),
             "status": (info.get("status") or {}).get("state") or t.get("status"),
         }
+    if CFG.get("only_roots"):  # hide Claude sessions outside the project roots (screenshots, demos)
+        inside = lambda c: any(c == r or c.startswith(r + "/") for r in ROOTS)
+        result = {k: v for k, v in result.items() if any(inside(c) for c in [v["cwd"] or ""] + v["work_cwds"])}
     out(result)
 
 
