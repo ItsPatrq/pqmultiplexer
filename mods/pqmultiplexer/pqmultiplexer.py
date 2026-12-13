@@ -578,6 +578,41 @@ def read_transcript(path):
     return info
 
 
+# Claude Code's status line (~/.claude/statusline.sh) saves its input here when it runs in Herdr
+STATUS = CLAUDE / "pqmux-status"
+
+
+def status_of(sid):
+    """model and context use from the session's last status-line update"""
+    try:
+        d = json.loads((STATUS / f"{sid}.json").read_text()) if sid else {}
+    except (OSError, ValueError):
+        d = {}
+    cw = d.get("context_window") or {}
+    used, size = cw.get("total_input_tokens"), cw.get("context_window_size")
+    pct = cw.get("used_percentage")
+    if used and size:
+        pct = min(100, used * 100 / size)
+    return {"model": (d.get("model") or {}).get("display_name"), "ctx_pct": pct, "ctx_used": used,
+            "ctx_size": size, "cost": (d.get("cost") or {}).get("total_cost_usd")}
+
+
+def usage():
+    """account-wide 5 h / 7 d limits from the newest status-line update"""
+    files = sorted(STATUS.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True) if STATUS.is_dir() else []
+    for f in files[:5]:
+        try:
+            rl = json.loads(f.read_text()).get("rate_limits") or {}
+        except (OSError, ValueError):
+            continue
+        if rl:
+            g = lambda k: rl.get(k) or {}
+            return {"five_pct": g("five_hour").get("used_percentage"), "five_reset": g("five_hour").get("resets_at"),
+                    "week_pct": g("seven_day").get("used_percentage"), "week_reset": g("seven_day").get("resets_at"),
+                    "at": f.stat().st_mtime}
+    return None
+
+
 def sessions():
     r = run([HC, "ls", "--json"])
     try:
@@ -645,11 +680,13 @@ def sessions():
             "last_api": ti.get("last_api"), "ttl": ti.get("ttl") or CFG["default_ttl"],
             "ttl_known": bool(ti.get("ttl")), "hit": ti.get("hit"), "ctx": ti.get("ctx"),
             "asks": bool(ti.get("asks")), "last_text": ti.get("last_text"),
+            **status_of(Path(tx).stem if tx else None),
             "status": (info.get("status") or {}).get("state") or t.get("status"),
         }
+    result["_usage"] = usage()
     if CFG.get("only_roots"):  # hide Claude sessions outside the project roots (screenshots, demos)
         inside = lambda c: any(c == r or c.startswith(r + "/") for r in ROOTS)
-        result = {k: v for k, v in result.items() if any(inside(c) for c in [v["cwd"] or ""] + v["work_cwds"])}
+        result = {k: v for k, v in result.items() if k == "_usage" or any(inside(c) for c in [v["cwd"] or ""] + v["work_cwds"])}
     out(result)
 
 

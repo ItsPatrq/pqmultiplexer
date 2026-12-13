@@ -36,6 +36,21 @@ Settings (optional), `~/.config/herdr-app/pqmultiplexer.json`:
 `{"roots": ["~/Dev"], "scan_depth": 2, "branch_prefix": "feat/", "default_ttl": 300, "only_roots": false}`
 (`only_roots`: hide Claude sessions outside the roots, e.g. for screenshots).
 
+## Model, context and usage from Claude's status line
+
+The panel shows each agent's model and context use on its tab, and the account's 5-hour and
+7-day usage at the top left. It reads them from `~/.claude/pqmux-status/<session>.json`, which
+your Claude Code status-line script writes when it runs inside Herdr. Add to the top of it:
+
+```bash
+input=$(cat)
+if [ -n "$HC_TERMINAL_ID" ]; then     # inside Herdr: hand the data to PqMultiplexer
+  SID=$(echo "$input" | jq -r '.session_id // empty')
+  [ -n "$SID" ] && mkdir -p ~/.claude/pqmux-status && echo "$input" > ~/.claude/pqmux-status/$SID.json
+  # print a short line here (or nothing), then: exit 0
+fi
+```
+
 ## Files
 
 - `layouts/pqmultiplexer.json` – the layout; `themes/pqglass.json` – the theme.

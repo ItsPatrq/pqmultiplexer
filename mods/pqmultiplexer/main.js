@@ -669,7 +669,11 @@ export default class PqMultiplexer extends View {
   pollSessions(cx) {
     cx.spawn(async (cx) => {
       const data = await call("sessions");
-      if (data && JSON.stringify(data) !== JSON.stringify(sessionsNow())) setShared("pqmux.sessions", data);
+      if (!data) return;
+      const usage = data._usage || null;
+      delete data._usage;
+      if (JSON.stringify(data) !== JSON.stringify(sessionsNow())) setShared("pqmux.sessions", data);
+      if (JSON.stringify(usage) !== JSON.stringify(shared("pqmux.usage") ?? null)) setShared("pqmux.usage", usage);
     });
   }
 
@@ -842,8 +846,25 @@ export default class PqMultiplexer extends View {
       .text_size(11.5).font_medium().text_color(t.dim).child(title).when(Boolean(extra), (el) => el.child(extra));
   }
 
+  // title, and the account's 5 h / 7 d usage (from Claude Code's status line, see statusline.sh)
   renderBrand(t) {
-    return h_flex().size_full().pl(84).items_center().text_size(12.5).font_semibold().text_color(t.muted).child("PqMultiplexer");
+    const u = shared("pqmux.usage");
+    const now = Date.now() / 1000;
+    const left = (ts) => {
+      if (!ts) return "";
+      const m = Math.max(0, Math.round((ts - now) / 60));
+      return m >= 1440 ? `${Math.floor(m / 1440)}d${Math.floor((m % 1440) / 60) || ""}${m % 1440 >= 60 ? "h" : ""}` : m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? String(m % 60).padStart(2, "0") : ""}` : `${m}m`;
+    };
+    const col = (p) => (p >= 90 ? t.blocked : p >= 70 ? t.working : t.dim);
+    const chip = (label, pct, reset) => pct == null ? null : h_flex().gap(3).items_center()
+      .child(div().text_color(t.dim).child(label))
+      .child(div().font_medium().text_color(col(pct)).child(`${Math.round(pct)}%`))
+      .child(div().text_color(t.dim).opacity(0.8).child(left(reset)));
+    const chips = u ? [chip("5h", u.five_pct, u.five_reset), chip("7d", u.week_pct, u.week_reset)].filter(Boolean) : [];
+    return h_flex().id("cp-brand").size_full().pl(84).pr(12).gap(10).items_center()
+      .when(chips.length > 0, (el) => el.tooltip(`Claude usage limits: 5-hour window ${Math.round(u.five_pct ?? 0)}%, resets in ${left(u.five_reset)}; 7-day ${Math.round(u.week_pct ?? 0)}%, resets in ${left(u.week_reset)}`))
+      .child(div().flex_1().text_size(12.5).font_semibold().text_color(t.muted).child("PqMultiplexer"))
+      .children(chips.map((c) => c.text_size(11)));
   }
 
   renderProjects(t) {
@@ -1377,6 +1398,9 @@ export default class PqMultiplexer extends View {
         .on_click(() => { setShared("pqmux.view", "agent"); run("layout.select", { stack: "view", child: "agent" }); run("agent.focus", { terminal: p.terminal }); })
         .child(mark(t, a?.status !== "working" && x?.s?.asks ? "blocked" : a?.status))
         .child(div().max_w(260).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(x?.s?.title || p.name || p.title || p.terminal))
+        .when(Boolean(x?.s?.model), (el) => el.child(div().text_size(11).text_color(t.dim).child(x.s.model.replace(/^Claude /, ""))))
+        .when(x?.s?.ctx_pct != null, (el) => el.child(div().text_size(11).tooltip(`Context: ${Math.round(x.s.ctx_used / 1000)}k of ${Math.round(x.s.ctx_size / 1000)}k tokens`)
+          .text_color(x.s.ctx_pct >= 90 ? t.blocked : x.s.ctx_pct >= 70 ? t.working : t.dim).child(`ctx ${Math.round(x.s.ctx_pct)}%`)))
         .child(div().text_size(11.5).text_color(kindColor(t, k)).child(cacheText(k, r) + hit))
         .when(canClose, (el) => el.child(closeX(`cp-ax-${p.pane}`, p, "agent")));
     };
