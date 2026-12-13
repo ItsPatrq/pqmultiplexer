@@ -487,7 +487,26 @@ def overview(path):
     agents_md = [n for n in ("CLAUDE.md", "AGENTS.md", ".claude/CLAUDE.md") if (P / n).exists()]
     out({"path": path, "readme": text, "readme_path": str(readme) if readme else None,
          "scripts": discover_scripts(path), "agent_docs": agents_md, "setup": install_cmd(path),
-         "handoff": newest_handoff(path)})
+         "handoff": newest_handoff(path), "web": web_url(path)})
+
+
+def web_url(path):
+    """the remote (origin, else the first) as a browser link: git@host:o/r.git -> https://host/o/r"""
+    remotes = (git(path, "remote") or "").split()
+    if not remotes:
+        return None
+    name = "origin" if "origin" in remotes else remotes[0]
+    u = (git(path, "remote", "get-url", name) or "").strip()
+    m = re.match(r"^(?:ssh://)?(?:[\w.-]+@)?([\w.-]+)[:/](?:\d+/)?(.+?)(?:\.git)?/?$", u) if not u.startswith("http") else None
+    if m:
+        u = f"https://{m.group(1)}/{m.group(2)}"
+    u = re.sub(r"^(https?://)[^@/]+@", r"\1", u)   # drop credentials in https remotes
+    if u.endswith(".git"):
+        u = u[:-4]
+    if not u.startswith("http"):
+        return None
+    host = u.split("/")[2]
+    return {"url": u, "host": host, "name": name}
 
 
 def newest_handoff(path):

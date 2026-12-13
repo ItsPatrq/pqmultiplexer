@@ -194,8 +194,8 @@ function tabProject(tabId, roots) {
 }
 // show a project everywhere: its space, else the space of a Claude working in it; else the
 // right side shows "nothing open" for it (sync handles that)
-// Prefers the Claude that is busiest in the project (working, asking, warm cache), wherever it runs;
-// with none, shows the project's Overview.
+// Shows the project's open Claude session, wherever it runs (busiest first: working, asking,
+// warm cache, then idle); with none open, the project's Overview.
 function selectProject(root) {
   setShared("pqmux.project", root);
   const roots = shared("pqmux.roots") || [root];
@@ -204,8 +204,8 @@ function selectProject(root) {
     + (l.s?.last_api && now - l.s.last_api < (l.s.ttl || 300) ? 1 : 0);
   const x = liveSessions().filter((l) => projectOf(l.cwd, roots) === root).sort((a, b) => score(b) - score(a))[0];
   const space = spaceFor(root);
-  const busy = x && score(x) > 0;
-  // nobody active in the project: open its Overview (the agent view would show an idle or empty pane)
+  const busy = Boolean(x);
+  // no Claude session open in the project: open its Overview
   const overview = () => { setShared("pqmux.view", "overview"); run("layout.select", { stack: "view", child: "overview" }); };
   if (!busy) { if (space) run("space.select", { id: space.id }); overview(); return; }
   // someone is busy: show that agent
@@ -1263,6 +1263,9 @@ export default class PqMultiplexer extends View {
         .child(btn("ov-term", "Open terminal", false, () => launchIn(ws, "terminal")))
         .when(!ws.main, (el) => el.child(btn("ov-review", "Review", false, () => showView("review"), "Diff against the base branch, comment on lines, send to the agent")))
         .when(Boolean(o?.setup), (el) => el.child(btn("ov-setup", `Set up: ${o?.setup}`, false, () => launchIn(ws, "terminal", o.setup), "Install dependencies in a terminal")))
+        .when(Boolean(o?.web?.url), (el) => el.child(btn("ov-web", `${o.web.host === "github.com" ? "GitHub" : o.web.host === "gitlab.com" ? "GitLab" : o.web.host} ↗`, false,
+          (_e, cx) => cx.spawn(async () => { try { await exec("open", [ws.main ? o.web.url : `${o.web.url}/tree/${ws.branch}`]); } catch (e) {} }),
+          ws.main ? `Open ${o.web.url} in the browser` : `Open the ${ws.branch} branch on ${o.web.host} (once pushed)`)))
         .child(btn("ov-code", "VS Code ↗", false, (_e, cx) => cx.spawn(async () => { try { await exec("open", ["-a", "Visual Studio Code", ws.path]); } catch (e) {} }))))
       .when(Boolean(o?.agent_docs?.length), (el) => el.child(div().pt(8).text_size(11.5).text_color(t.dim).child(`Agent instructions: ${o.agent_docs.join(", ")}`)))
       .child(section("Handoff", o?.handoff ? `${o.handoff.auto ? "automatic" : "by an agent"} · ${ago(o.handoff.mtime, now)} ago` : null))
