@@ -598,19 +598,23 @@ def status_of(sid):
 
 
 def usage():
-    """account-wide 5 h / 7 d limits from the newest status-line update"""
+    """account-wide 5 h / 7 d limits: each from the newest status-line update that has it
+    (Claude Code leaves a window out of some updates)"""
     files = sorted(STATUS.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True) if STATUS.is_dir() else []
-    for f in files[:5]:
+    now, out = time.time(), {}
+    for f in files[:20]:
         try:
             rl = json.loads(f.read_text()).get("rate_limits") or {}
         except (OSError, ValueError):
             continue
-        if rl:
-            g = lambda k: rl.get(k) or {}
-            return {"five_pct": g("five_hour").get("used_percentage"), "five_reset": g("five_hour").get("resets_at"),
-                    "week_pct": g("seven_day").get("used_percentage"), "week_reset": g("seven_day").get("resets_at"),
-                    "at": f.stat().st_mtime}
-    return None
+        for key, name in (("five", "five_hour"), ("week", "seven_day")):
+            w = rl.get(name) or {}
+            if f"{key}_pct" not in out and w.get("used_percentage") is not None and (w.get("resets_at") or now + 1) > now:
+                out[f"{key}_pct"], out[f"{key}_reset"] = w["used_percentage"], w.get("resets_at")
+        out.setdefault("at", f.stat().st_mtime)
+        if "five_pct" in out and "week_pct" in out:
+            break
+    return out if ("five_pct" in out or "week_pct" in out) else None
 
 
 def sessions():
