@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install PqMultiplexer into Herdr.app (macOS).
-#   ./install.sh            layout, mod, theme, pqmux-history, cmd-j key
+#   ./install.sh            layout, mod, theme, pqmux-history, keys
 #   ./install.sh --claude   also the Claude Code skills and hooks (session history, handoffs)
 #   ./install.sh --link     symlink the mod instead of copying (for hacking on it)
 # Never overwrites an existing file of yours: rerun with --force to replace this project's files.
@@ -71,6 +71,23 @@ if "cmd-j" in g and g["cmd-j"] != "pqmultiplexer.next":
     print(f"skip   cmd-j (yours: {g['cmd-j']}); bind another key to pqmultiplexer.next")
 else:
     g["cmd-j"] = "pqmultiplexer.next"; json.dump(d, open(p, "w"), indent=2); print("added  cmd-j -> pqmultiplexer.next")
+PY
+
+# layout keys (only while the PqMultiplexer layout shows): numbers follow the panels
+python3 - "$H/keys.json" "$here/keys/pqmultiplexer.json" <<'PY'
+import json, sys
+p, src = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(p))
+except (OSError, ValueError):
+    d = {}
+want = json.load(open(src))["layout:pqmultiplexer"]
+sec = d.setdefault("layout:pqmultiplexer", {})
+added = [k for k in want if k not in sec]
+for k in added: sec[k] = want[k]
+kept = [k for k in want if sec[k] != want[k]]
+json.dump(d, open(p, "w"), indent=2)
+print(f"added  {len(added)} layout keys" + (f"; kept yours for {', '.join(kept)}" if kept else ""))
 PY
 
 if ((claude)); then

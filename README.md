@@ -93,6 +93,21 @@ sessions and how to search them to the session's context; elsewhere it prints no
   message ends with "?" or uses AskUserQuestion), finished, or idle with the cache about to expire.
   cmd-j jumps to the first. The Dock badge counts the first two kinds. An idle agent with 20k+
   tokens of context gets a toast 5 min (1 h cache) or 1 min (5 min cache) before expiry.
+- **Keys** (only while this layout shows; `keys/pqmultiplexer.json`, merged by install.sh):
+
+  | Keys | Does |
+  |---|---|
+  | ⌘1-⌘9 | workstream N of the shown project (numbers shown on the rows) |
+  | ⌃1-⌃9 | project N in the Projects list |
+  | ⌘] / ⌘[ | next / previous workstream |
+  | ⌥⌘] / ⌥⌘[ | next / previous project |
+  | ⇧⌘] / ⇧⌘[, ⌃Tab / ⌃⇧Tab | next / previous agent or terminal tab in the shown view |
+  | ⌘E | flip between Agent and Terminal |
+  | ⇧⌘O / A / T / R / G / E | Overview, Agent, Terminal, Review, Changes (git), Files |
+  | ⌘T | new agent or terminal, matching the shown view |
+  | ⌘J | jump to the agent that needs you |
+
+  A number with nothing behind it does nothing.
 - **Ports**: each linked worktree gets 10 ports from 4100-8990 (stable per path):
   `PQMUX_PORT_BASE`, `PORT`, and `COMPOSE_PROJECT_NAME=<repo>-<worktree>` in its agents (set by
   sclaude) and terminals (set by the mod).

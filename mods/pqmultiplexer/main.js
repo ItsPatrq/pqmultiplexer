@@ -506,6 +506,67 @@ function closePane(p) {
 }
 
 
+// ---------------------------------------------------------------- keyboard
+// keys.json "layout:pqmultiplexer" sends these (see install.sh). Numbers follow what the
+// panels show: cmd-N = Nth workstream in the middle, ctrl-N = Nth project on the left.
+// A number past the end does nothing (no "no such tab" toast).
+function openWs(ws) {
+  setShared("pqmux.ws", ws);
+  const [sp, tb] = wsTab(ws);
+  if (!tb) { showView("overview"); return; }
+  run("space.select", { id: sp.id });
+  run("tab.select", { id: tb.id });
+  const v = wantedView();
+  showView(v === "agent" || v === "terminal" ? v : "overview");
+}
+// the item d steps from cur in list, wrapping; cur not in list: the first (or last going back)
+function stepIn(list, cur, d) {
+  const n = list.length;
+  if (!n) return null;
+  const i = list.indexOf(cur);
+  if (i < 0) return d > 0 ? list[0] : list[n - 1];
+  return list[(i + d + n) % n];
+}
+// the shown view's tabs in the strip: agents or terminals of the shown workstream
+function stepPane(d) {
+  const tab = shownTab();
+  if (!tab) return;
+  const tp = tabPanes(tab.id);
+  if (wantedView() === "terminal") {
+    const next = stepIn(tp.shells.map((p) => p.terminal), terminalBlock(), d);
+    if (!next) return;
+    pickShell(tab.id, next);
+    setShared("pqmux.view", "terminal");
+    run("layout.select", { stack: "view", child: "terminal" });
+    run("pane.focus", { terminal: next });
+  } else {
+    const next = stepIn(tp.agents.map((p) => p.terminal), agentFor(tab.id, tp), d);
+    if (next) pickAgent(tab.id, next);
+  }
+}
+function keyCommand(c) {
+  const wo = shared("pqmux.worder");
+  const wss = wo && wo.root === shared("pqmux.project") ? wo.list : [];
+  const roots = shared("pqmux.porder") || [];
+  let m;
+  if ((m = /^ws([1-9])$/.exec(c))) { const ws = wss[+m[1] - 1]; if (ws) openWs(ws); return; }
+  if ((m = /^proj([1-9])$/.exec(c))) { const r = roots[+m[1] - 1]; if (r) selectProject(r); return; }
+  if (c === "ws-next" || c === "ws-prev") {
+    const cur = shared("pqmux.ws")?.path;
+    const p = stepIn(wss.map((w) => w.path), cur, c === "ws-next" ? 1 : -1);
+    const ws = wss.find((w) => w.path === p);
+    if (ws) openWs(ws);
+    return;
+  }
+  if (c === "proj-next" || c === "proj-prev") { const r = stepIn(roots, shared("pqmux.project"), c === "proj-next" ? 1 : -1); if (r) selectProject(r); return; }
+  if (c === "pane-next" || c === "pane-prev") { stepPane(c === "pane-next" ? 1 : -1); return; }
+  if ((m = /^view-(overview|agent|terminal|review|changes|files)$/.exec(c))) { showView(m[1]); return; }
+  if (c === "view-toggle") { showView(wantedView() === "agent" ? "terminal" : "agent"); return; }
+  if (c === "new") { const v = wantedView(); newPane(v === "terminal" ? "terminal" : "agent"); if (v !== "agent" && v !== "terminal") showView("agent"); return; }
+}
+// a small key hint on a row ("⌘1"), for the first nine
+const keyHint = (t, prefix, i) => i < 9 ? div().flex_none().text_size(10.5).text_color(t.dim).opacity(0.7).child(`${prefix}${i + 1}`) : null;
+
 // ---------------------------------------------------------------- right-click menus
 // One menu mod for everything: the layout's terminal_menu (props {tab:"pane", target}) and the
 // panels' rows (props {menu: "project" | "workstream" | "agent" | "terminal", ...}).
@@ -662,6 +723,7 @@ export default class PqMultiplexer extends View {
           const c = await nextCommand();
           if (c === "new-project") openNewProject();
           if (c === "next") { const top = attention(Date.now() / 1000)[0]; if (top) jumpTo(top.x); else notify({ title: "Nobody needs you", body: "No agent is waiting.", timeout: 2500 }); }
+          else keyCommand(c);
         }
       });
     }
@@ -986,6 +1048,8 @@ export default class PqMultiplexer extends View {
       const last = Math.max(p.last || 0, ...ss.map((x) => x.s?.last_api || 0));
       return { ...p, space, ss, status, last, rank: status === "blocked" || status === "working" ? 0 : space ? 1 : 2 };
     }).sort((a, b) => a.rank - b.rank || b.last - a.last || a.name.localeCompare(b.name));
+    const order = rows.map((r) => r.root);
+    if (JSON.stringify(order) !== JSON.stringify(shared("pqmux.porder"))) setShared("pqmux.porder", order);
 
     // Claude sessions outside every project (e.g. one started in ~): listed apart, never in a project
     const others = live.filter((x) => !projectOf(x.cwd, roots));
@@ -1031,7 +1095,7 @@ export default class PqMultiplexer extends View {
         .child(div().id("cp-new-project").px(6).rounded(5).text_size(15).text_color(t.dim).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("New project: folder, git, optional GitHub repo")
           .on_click(() => openNewProject()).child("+"))))
-      .child(v_flex().id("cp-projects").flex_1().min_h(0).px(6).pb(8).gap(1).overflow_y_scrollbar().children(rows.map((r) => {
+      .child(v_flex().id("cp-projects").flex_1().min_h(0).px(6).pb(8).gap(1).overflow_y_scrollbar().children(rows.map((r, ri) => {
         const [kind, rem] = groupCache(r.ss, now);
         const right = kind ? cacheText(kind, rem) : ago(r.last, now);
         const isSel = r.root === selected;
@@ -1053,7 +1117,8 @@ export default class PqMultiplexer extends View {
             .child(div().flex_1().min_w(0).truncate().text_size(13.5)
               .text_color(bright ? t.foreground : t.muted).when(r.rank < 2, (el) => el.font_medium()).child(r.name))
             .when(r.status && r.status !== "idle", (el) => el.child(mark(t, r.status)))
-            .child(div().flex_none().text_size(11.5).text_color(kind ? kindColor(t, kind) : t.dim).child(right)))
+            .child(div().flex_none().text_size(11.5).text_color(kind ? kindColor(t, kind) : t.dim).child(right))
+            .when(ri < 9, (el) => el.child(keyHint(t, "⌃", ri))))
           .child(h_flex().pl(25).gap(6).items_center().text_size(11).text_color(t.dim)
             .child(div().flex_1().min_w(0).truncate().child(short))
             .child(div().flex_none().px(5).rounded(4).when(n > 0, (el) => el.bg(t.raised).text_color(t.muted))
@@ -1080,7 +1145,10 @@ export default class PqMultiplexer extends View {
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("New workstream: worktree + branch + Claude")
       .on_click((_e, cx) => this.startAdding(cx)).child("+");
 
-    const rows = feats.map((f) => {
+    const wl = feats.map((f) => wsOf(root, f));
+    const wo = shared("pqmux.worder");
+    if (!wo || wo.root !== root || JSON.stringify(wo.list) !== JSON.stringify(wl)) setShared("pqmux.worder", { root, list: wl });
+    const rows = feats.map((f, fi) => {
       const tabs = tabsFor(space, f, feats);
       const ss = live.filter((x) => featureOf(x.cwd, feats) === f);
       const status = worst(ss.map((x) => x.status));
@@ -1106,7 +1174,8 @@ export default class PqMultiplexer extends View {
           .child(div().flex_1().min_w(0).truncate().font_medium().text_color(tabs.length ? t.foreground : t.muted).child(f.name))
           .child(action(`cp-s-${id}`, "+ agent", "Another Claude agent in this workstream", () => this.addSession(root, f, feats)))
           .when(!f.main && !tabs.length, (el) => el.child(action(`cp-rm-${id}`, "remove", "Remove the worktree (branch kept)", (cx) => this.removeFeature(root, f, cx))))
-          .when(Boolean(kind), (el) => el.child(div().flex_none().text_size(11.5).text_color(kindColor(t, kind)).child(cacheText(kind, rem)))))
+          .when(Boolean(kind), (el) => el.child(div().flex_none().text_size(11.5).text_color(kindColor(t, kind)).child(cacheText(kind, rem))))
+          .when(fi < 9, (el) => el.child(keyHint(t, "⌘", fi))))
         .when(Boolean(f.task), (el) => el.child(div().pl(20).truncate().text_size(11.5).text_color(t.muted).child(f.task)))
         .child(h_flex().pl(20).gap(8).items_center().text_size(11.5)
           .when(Boolean(f.stage), (el) => el.child(div().flex_none().px(5).rounded(4).text_size(10.5)
@@ -1693,7 +1762,8 @@ export default class PqMultiplexer extends View {
         .child(div().text_size(11.5).text_color(kindColor(t, k)).child(text)));
     }
 
-    const seg = (id, label, n) => h_flex().id(`cp-view-${id}`).h(24).px(10).gap(5).items_center().rounded(6).cursor_pointer()
+    const VKEY = { overview: "⇧⌘O", agent: "⇧⌘A", terminal: "⇧⌘T", review: "⇧⌘R", changes: "⇧⌘G", files: "⇧⌘E" };
+    const seg = (id, label, n) => h_flex().id(`cp-view-${id}`).tooltip(`${label}  ${VKEY[id]}`).h(24).px(10).gap(5).items_center().rounded(6).cursor_pointer()
       .text_size(12).font_medium()
       .when(view === id, (el) => el.bg(t.selected).text_color(t.foreground))
       .when(view !== id, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
