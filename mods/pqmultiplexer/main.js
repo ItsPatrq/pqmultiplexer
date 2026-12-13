@@ -194,12 +194,16 @@ function tabProject(tabId, roots) {
 }
 // show a project everywhere: its space, else the space of a Claude working in it; else the
 // right side shows "nothing open" for it (sync handles that)
+// Prefers the Claude that is busiest in the project (working, asking, warm cache), wherever it runs.
 function selectProject(root) {
   setShared("pqmux.project", root);
-  const space = spaceFor(root);
-  if (space) { run("space.select", { id: space.id }); return; }
   const roots = shared("pqmux.roots") || [root];
-  const x = liveSessions().find((l) => projectOf(l.cwd, roots) === root);
+  const now = Date.now() / 1000;
+  const score = (l) => (l.status === "working" ? 3 : l.status === "blocked" ? 2 : 0)
+    + (l.s?.last_api && now - l.s.last_api < (l.s.ttl || 300) ? 1 : 0);
+  const x = liveSessions().filter((l) => projectOf(l.cwd, roots) === root).sort((a, b) => score(b) - score(a))[0];
+  const space = spaceFor(root);
+  if (space && (!x || score(x) === 0 || x.a.space === space.id)) { run("space.select", { id: space.id }); return; }
   if (x) {
     if (x.a.space) run("space.select", { id: x.a.space });
     if (x.a.tab) run("tab.select", { id: x.a.tab });
@@ -456,8 +460,11 @@ async function finishWs(ws) {
     : { title: `Worktree removed, branch kept`, body: del?.error || "", level: "warning" });
 }
 
+// close a pane; the last pane of a tab closes the tab (the worktree and branch stay)
 function closePane(p) {
-  run("pane.close", { pane: p.pane });
+  const left = panes().filter((x) => x.tab === p.tab && x.terminal).length;
+  if (left <= 1 && p.tab) run("tab.close", { id: p.tab, confirmed: true });
+  else run("pane.close", { pane: p.pane });
 }
 
 
@@ -533,7 +540,7 @@ function terminalItems(addr, paneId) {
     ] : []),
     ...(cwd ? [{ label: "Copy folder path", icon: "folder", run: () => copyText(cwd) }] : []),
     { label: "Send right-clicks to the program", icon: "monitor", run: () => run("terminal.right_click", { terminal: addr, to: "program" }) },
-    ...(mp && siblings > 1 ? [{ label: `Close this ${what}`, icon: "x", danger: true, run: () => run("pane.close", { pane: mp.pane }) }] : []),
+    ...(mp ? [{ label: siblings > 1 ? `Close this ${what}` : `Close this ${what} (and its tab)`, icon: "x", danger: true, run: () => closePane(mp) }] : []),
     ...(wsHere ? [{ sep: true }, ...wsItems(wsHere)] : []),
   ];
 }
@@ -608,15 +615,41 @@ export default class PqMultiplexer extends View {
       this.rv = {};            // path -> {data, at}
       this.diffs = {};         // path|file -> diff text
       this.comments = {};      // path -> [{file, line, code, text}]
-      cx.timer.every(1500, (cx) => {
+      cx.timer.every(250, (cx) => {
         const ws = shared("pqmux.ws");
         if (!ws || ws.main || !ws.branch) return;
         const r = this.rv[ws.path];
-        if (!r || Date.now() - r.at > 12000) this.loadReview(ws, cx);
+        if (this.loadingReview !== ws.path && (!r || Date.now() - r.at > 12000)) this.loadReview(ws, cx);
       });
     }
     if (this.panel === "features") {
       cx.timer.every(8000, (cx) => { if (window()?.visible !== false) this.loadFeatures(this.root(), cx, true); });
+    }
+    // react to a new project / workstream within 0.2 s (cheap checks; loads only on change)
+    if (["features", "sessions", "overview"].includes(this.panel)) {
+      cx.timer.every(200, (cx) => {
+        if (this.panel === "features") {
+          const root = this.root();
+          if (root !== this.seenRoot) {
+            this.seenRoot = root;
+            if (root && !this.features[root]) this.loadFeatures(root, cx);
+            if (root && Date.now() - (this.historyAt[root] || 0) > 30000) this.loadHistory(root, cx);
+            cx.notify();
+          }
+          this.syncWorkstream(root);
+        }
+        if (this.panel === "sessions") this.syncView();
+        if (this.panel === "overview") {
+          const ws = shared("pqmux.ws");
+          const key = ws ? `${ws.root}|${ws.path}` : "";
+          if (key !== this.seenWs) {
+            this.seenWs = key;
+            if (ws && Date.now() - (this.ovAt[ws.path] || 0) > 5000) this.loadOverview(ws, cx);
+            if (ws && Date.now() - (this.historyAt[ws.root] || 0) > 30000) this.loadHistory(ws.root, cx);
+            cx.notify();
+          }
+        }
+      });
     }
     if (["projects", "features", "sessions", "overview"].includes(this.panel)) {
       // the clock: every second while a cache is about to expire, else every 10 s
@@ -718,7 +751,7 @@ export default class PqMultiplexer extends View {
     cx.spawn(async (cx) => {
       const list = await call("features", root);
       this.loading[root] = false;
-      if (Array.isArray(list)) { this.features[root] = list; cx.notify(); }
+      if (Array.isArray(list)) { this.features[root] = list; this.syncWorkstream(root); cx.notify(); }
     });
   }
 
@@ -1398,7 +1431,7 @@ export default class PqMultiplexer extends View {
     const view = wantedView();
     const shownAgent = focused()?.agent;
     const shownShell = terminalBlock();
-    const canClose = tp.all.length > 1;   // the last pane would close the workstream
+    const canClose = tp.all.length > 0;   // closing the last pane closes its tab, the worktree stays
 
     const closeX = (id, p, what) => div().id(id).px(3).rounded(4).text_size(12).text_color(t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(`Close this ${what} (ends it)`)
