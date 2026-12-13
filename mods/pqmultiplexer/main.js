@@ -1212,7 +1212,7 @@ export default class PqMultiplexer extends View {
 
   // ------------------------------------------------------------- New project dialog
   initNewProject(cx) {
-    this.np = { parent: null, roots: [], gh: false, login: null, readme: true, claude_md: true, gitignore: "macos",
+    this.np = { parent: null, roots: [], gh: false, login: null, readme: true, claude_md: true, gitignore: ["macos"],
       remote: "none", visibility: "private", start: true, busy: false, error: null };
     this.npName = InputState.new({ value: "", placeholder: "my-project" });
     this.npDesc = InputState.new({ value: "", placeholder: "What it is (optional): README, CLAUDE.md, GitHub" });
@@ -1295,9 +1295,12 @@ export default class PqMultiplexer extends View {
       .child(h_flex().gap(6).flex_wrap()
         .child(check("np-readme", "README.md", "readme"))
         .child(check("np-claude", "CLAUDE.md", "claude_md", "Project instructions for Claude, to fill in")))
-      .child(div().pt(8).text_size(11.5).text_color(t.dim).child(".gitignore"))
-      .child(h_flex().pt(4).gap(6).flex_wrap().children(["none", "macos", "node", "python", "go", "rust"].map((g) =>
-        chip(`np-gi-${g}`, { none: "None", macos: "macOS only", node: "Node", python: "Python", go: "Go", rust: "Rust" }[g], np.gitignore === g, () => { np.gitignore = g; }))))
+      .child(div().pt(8).text_size(11.5).text_color(t.dim).child(".gitignore (pick any; none = no file)"))
+      .child(h_flex().pt(4).gap(6).flex_wrap().children(["macos", "node", "python", "go", "rust"].map((g) => {
+        const on = np.gitignore.includes(g);
+        return chip(`np-gi-${g}`, `${on ? "✓ " : ""}${{ macos: "macOS", node: "Node", python: "Python", go: "Go", rust: "Rust" }[g]}`, on,
+          () => { np.gitignore = on ? np.gitignore.filter((x) => x !== g) : [...np.gitignore, g]; });
+      })))
       .child(label(`Remote${np.login ? ` · GitHub as ${np.login}` : np.gh ? " · gh is not signed in" : ""}`))
       .child(h_flex().gap(6).flex_wrap()
         .child(chip("np-r-none", "None (local only)", np.remote === "none", () => { np.remote = "none"; }))

@@ -838,8 +838,7 @@ def sessions():
 
 # ------------------------------------------------------------------ new project
 GITIGNORE = {
-    "none": "",
-    "macos": ".DS_Store\n",
+        "macos": ".DS_Store\n",
     "node": ".DS_Store\nnode_modules/\ndist/\nbuild/\n.env\n.env.*\n!.env.example\n*.log\ncoverage/\n",
     "python": ".DS_Store\n__pycache__/\n*.py[cod]\n.venv/\nvenv/\n.env\n.env.*\n!.env.example\n"
               "dist/\nbuild/\n*.egg-info/\n.pytest_cache/\n.ruff_cache/\n.mypy_cache/\n",
@@ -881,7 +880,7 @@ def add_root(parent):
 
 
 def new_project(spec):
-    """spec: {parent, name, readme, claude_md, gitignore, remote: none|github|url, visibility, url, description}"""
+    """spec: {parent, name, readme, claude_md, gitignore: [macos|node|python|go|rust], remote: none|github|url, visibility, url, description}"""
     o = json.loads(spec)
     name, parent = (o.get("name") or "").strip(), os.path.expanduser((o.get("parent") or "").strip()).rstrip("/")
     if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."):
@@ -900,7 +899,15 @@ def new_project(spec):
     if o.get("readme"):
         desc = (o.get("description") or "").strip()
         P.joinpath("README.md").write_text(f"# {name}\n" + (f"\n{desc}\n" if desc else ""))
-    gi = GITIGNORE.get(o.get("gitignore") or "macos", "")
+    picks = o.get("gitignore", ["macos"])
+    picks = [picks] if isinstance(picks, str) else picks or []
+    lines, seen = [], set()
+    for k in picks:   # merged, each line once
+        for line in GITIGNORE.get(k, "").splitlines():
+            if line not in seen:
+                seen.add(line)
+                lines.append(line)
+    gi = "\n".join(lines) + "\n" if lines else ""
     if gi:
         P.joinpath(".gitignore").write_text(gi)
     if o.get("claude_md"):
