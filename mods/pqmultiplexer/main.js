@@ -245,9 +245,11 @@ function shownTab() {
 }
 function tabPanes(tabId) {
   const like = new Set(shared("pqmux.agentlike") || []);
-  const ag = new Set(agents().map((a) => a.pane));
+  const ag = agents();
+  const byPane = new Set(ag.map((a) => a.pane)), byTerm = new Set(ag.map((a) => a.address));
   const ps = panes().filter((p) => p.tab === tabId && p.terminal);
-  const isAgent = (p) => ag.has(p.pane) || like.has(p.pane);
+  const isAgent = (p) => byPane.has(p.pane) || byTerm.has(p.terminal) || like.has(p.pane)
+    || Boolean(p.program?.agent) || (p.app || "").startsWith("claude");
   return { all: ps, agents: ps.filter(isAgent), shells: ps.filter((p) => !isAgent(p)) };
 }
 function findNode(n, id) {
@@ -266,7 +268,8 @@ function setTerminalBlock(addr) {
     const stack = findNode(tree, "view");
     if (!stack) return;
     node = { id: "terminal", type: "block", content: { terminal: addr } };
-    stack.children.splice(2, 0, node);
+    const at = stack.children.findIndex((c) => c.id === "agent");
+    stack.children.splice(at >= 0 ? at + 1 : stack.children.length, 0, node);
   } else if (node.content?.terminal === addr) return;
   node.content = { terminal: addr };
   run("layout.set", { layout: tree });
@@ -294,7 +297,30 @@ function showView(view) {
   const child = away && (view === "agent" || view === "terminal") ? "noproject" : childFor(view, tp);
   run("layout.select", { stack: "view", child });
   if (child === "terminal") { const a = terminalBlock(); if (a) run("pane.focus", { terminal: a }); }
-  if (child === "agent") { const a = focused()?.agent || tp.agents[0]?.terminal; if (a) run("agent.focus", { terminal: a }); }
+  if (child === "agent") { const a = agentFor(tab.id, tp); if (a) run("agent.focus", { terminal: a }); }
+  if (child === "noterm" && tab) autoShell(tab.id, tp);
+}
+// the agent to show in a workstream: the last one picked there, the focused one if it is
+// here, else its first
+function agentFor(tabId, tp) {
+  const has = (a) => a && tp.agents.some((p) => p.terminal === a);
+  const mine = (shared("pqmux.agentsel") || {})[tabId];
+  if (has(mine)) return mine;
+  const fa = focused()?.agent;
+  return has(fa) ? fa : tp.agents[0]?.terminal || null;
+}
+function pickAgent(tabId, addr) {
+  setShared("pqmux.agentsel", { ...(shared("pqmux.agentsel") || {}), [tabId]: addr });
+  setShared("pqmux.view", "agent");
+  run("layout.select", { stack: "view", child: "agent" });
+  run("agent.focus", { terminal: addr });
+}
+// Terminal view on a workstream with no shell: start one instead of asking (once per visit)
+function autoShell(tabId, tp) {
+  const pend = shared("pqmux.pending");
+  if (pend && pend.tab === tabId && Date.now() - pend.at < 30000) return;
+  if (!tp.all.length) return;   // the tab's first pane isn't there yet; sync retries
+  newPane("terminal");
 }
 function pickShell(tabId, addr) {
   setShared("pqmux.term", { ...(shared("pqmux.term") || {}), [tabId]: addr });
@@ -1189,8 +1215,8 @@ export default class PqMultiplexer extends View {
     }
     if (tab.id !== this.syncedTab) {   // a different workstream: show its first agent
       this.syncedTab = tab.id;
-      const fa = focused()?.agent;
-      if (tp.agents.length && !tp.agents.some((p) => p.terminal === fa)) run("agent.focus", { terminal: tp.agents[0].terminal });
+      const a = agentFor(tab.id, tp);
+      if (a && a !== focused()?.agent) run("agent.focus", { terminal: a });
     }
     const want = (shared("pqmux.term") || {})[tab.id];
     const cur = terminalBlock();
@@ -1207,6 +1233,10 @@ export default class PqMultiplexer extends View {
     }
     const child = away && (v === "agent" || v === "terminal") ? "noproject" : childFor(v, tp);
     if (now !== child) run("layout.select", { stack: "view", child });
+    // entering the Terminal view of a workstream without a shell (switch, new workstream): start one
+    const visit = `${tab.id}|${v}`;
+    if (child !== "noterm") this.shellVisit = visit;
+    else if (this.shellVisit !== visit && tp.all.length) { this.shellVisit = visit; autoShell(tab.id, tp); }
     this.lastChild = child;
   }
 
@@ -1610,7 +1640,7 @@ export default class PqMultiplexer extends View {
       const on = p.terminal === shownAgent;
       return tabEl(`cp-at-${p.pane}`, on, kindColor(t, k))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "agent", terminal: p.terminal, pane: p.pane }, 20); })
-        .on_click(() => { setShared("pqmux.view", "agent"); run("layout.select", { stack: "view", child: "agent" }); run("agent.focus", { terminal: p.terminal }); })
+        .on_click(() => pickAgent(tab.id, p.terminal))
         .child(mark(t, a?.status !== "working" && x?.s?.asks ? "blocked" : a?.status))
         .child(div().max_w(260).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(x?.s?.title || p.name || p.title || p.terminal))
         .when(Boolean(x?.s?.model), (el) => el.child(div().text_size(11).text_color(t.dim).child(x.s.model.replace(/^Claude /, ""))))
