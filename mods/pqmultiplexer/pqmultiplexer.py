@@ -836,10 +836,118 @@ def sessions():
     out(result)
 
 
+# ------------------------------------------------------------------ new project
+GITIGNORE = {
+    "none": "",
+    "macos": ".DS_Store\n",
+    "node": ".DS_Store\nnode_modules/\ndist/\nbuild/\n.env\n.env.*\n!.env.example\n*.log\ncoverage/\n",
+    "python": ".DS_Store\n__pycache__/\n*.py[cod]\n.venv/\nvenv/\n.env\n.env.*\n!.env.example\n"
+              "dist/\nbuild/\n*.egg-info/\n.pytest_cache/\n.ruff_cache/\n.mypy_cache/\n",
+    "go": ".DS_Store\n/bin/\n*.test\n*.out\n.env\n",
+    "rust": ".DS_Store\n/target/\n.env\n",
+}
+
+
+def tool(name):
+    """a CLI from the usual places (the app's PATH is short)"""
+    import shutil
+    return shutil.which(name, path=os.pathsep.join([os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin",
+                                                     os.path.join(HOME, ".local/bin"), "/usr/bin", "/bin"]))
+
+
+def gh_user():
+    gh = tool("gh")
+    r = run([gh, "api", "user", "--jq", ".login"], timeout=15) if gh else None
+    out({"gh": bool(gh), "login": (r.stdout.strip() if r and r.returncode == 0 else None), "roots": ROOTS,
+         "home": HOME})
+
+
+def add_root(parent):
+    """make sure the panel lists projects in parent: add it to the settings' roots"""
+    parent = parent.rstrip("/")
+    if any(parent == r or parent.startswith(r + "/") and parent.count("/") - r.count("/") < int(CFG.get("scan_depth", 2))
+           for r in ROOTS):
+        return False
+    f = Path(HOME) / ".config/herdr-app/pqmultiplexer.json"
+    try:
+        cfg = json.loads(f.read_text())
+    except (OSError, ValueError):
+        cfg = {}
+    roots = cfg.get("roots") or list(CFG["roots"])
+    roots.append(parent.replace(HOME, "~", 1) if parent.startswith(HOME + "/") else parent)
+    cfg["roots"] = roots
+    f.write_text(json.dumps(cfg, indent=1) + "\n")
+    return True
+
+
+def new_project(spec):
+    """spec: {parent, name, readme, claude_md, gitignore, remote: none|github|url, visibility, url, description}"""
+    o = json.loads(spec)
+    name, parent = (o.get("name") or "").strip(), os.path.expanduser((o.get("parent") or "").strip()).rstrip("/")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (".", ".."):
+        return out({"error": "Name: letters, digits, dot, dash and underscore only"})
+    if not os.path.isdir(parent):
+        return out({"error": f"No folder {parent}"})
+    path = os.path.join(parent, name)
+    if os.path.exists(path):
+        return out({"error": f"{path} already exists"})
+    notes = []
+    os.makedirs(path)
+    r = run(["git", "init", "-q", "-b", "main", path])
+    if not r or r.returncode != 0:
+        return out({"error": "git init failed: " + (r.stderr.strip() if r else "git missing")})
+    P = Path(path)
+    if o.get("readme"):
+        desc = (o.get("description") or "").strip()
+        P.joinpath("README.md").write_text(f"# {name}\n" + (f"\n{desc}\n" if desc else ""))
+    gi = GITIGNORE.get(o.get("gitignore") or "macos", "")
+    if gi:
+        P.joinpath(".gitignore").write_text(gi)
+    if o.get("claude_md"):
+        P.joinpath("CLAUDE.md").write_text(f"# {name}\n\n" + ((o.get("description") or "").strip() + "\n\n" if o.get("description") else "")
+                                           + "## Commands\n\n(how to run, test and lint this project)\n")
+    if any(f.name != ".git" for f in P.iterdir()):
+        git(path, "add", "-A")
+        r = run(["git", "-C", path, "commit", "-q", "-m", "Initial commit"])
+        if not r or r.returncode != 0:
+            notes.append("first commit failed: " + (r.stderr.strip()[:200] if r else "?"))
+    remote, web = o.get("remote") or "none", None
+    if remote == "github":
+        gh = tool("gh")
+        if not gh:
+            notes.append("gh not found: no GitHub repo made")
+        else:
+            args = [gh, "repo", "create", name, "--" + (o.get("visibility") or "private"), "--source", path, "--remote", "origin"]
+            if (o.get("description") or "").strip():
+                args += ["--description", o["description"].strip()]
+            if git(path, "rev-parse", "HEAD"):
+                args.append("--push")
+            r = run(args, cwd=path, timeout=90)
+            if r and r.returncode == 0:
+                web = (r.stdout.strip().splitlines() or [None])[0]
+            else:
+                notes.append("GitHub repo not made: " + ((r.stderr or r.stdout).strip()[:300] if r else "gh timed out"))
+    elif remote == "url" and (o.get("url") or "").strip():
+        url = o["url"].strip()
+        git(path, "remote", "add", "origin", url)
+        if git(path, "rev-parse", "HEAD"):
+            r = run(["git", "-C", path, "push", "-u", "origin", "main"], timeout=90)
+            if not r or r.returncode != 0:
+                notes.append("push to origin failed (the remote is set; push later): " + ((r.stderr.strip()[:200]) if r else "timed out"))
+    added = add_root(parent)
+    if added:
+        notes.append(f"added {parent} to the project folders")
+    out({"path": path, "name": name, "web": web, "notes": notes})
+
+
 def main():
     a = sys.argv[1:]
     cmd = a[0] if a else ""
-    if cmd == "projects":
+    if cmd == "new-project" and len(a) == 2:
+        new_project(a[1])
+    elif cmd == "gh-user":
+        gh_user()
+    elif cmd == "projects":
         projects()
     elif cmd == "features" and len(a) == 2:
         features(a[1])

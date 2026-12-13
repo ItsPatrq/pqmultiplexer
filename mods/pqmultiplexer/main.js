@@ -280,11 +280,18 @@ function childFor(view, tp) {
   if (view === "terminal") return tp.shells.length && findNode(layout(), "terminal") ? "terminal" : "noterm";
   return view;
 }
+function openNewProject() {
+  openOverlay({ mod: "pqmultiplexer", kind: "dialog", modal: true, props: { panel: "newproject" }, width: 560, height: 640 });
+}
+
 function showView(view) {
   setShared("pqmux.view", view);
   const tab = shownTab();
-  const tp = tab ? tabPanes(tab.id) : { all: [], agents: [], shells: [] };
-  const child = childFor(view, tp);
+  // the shown tab belongs to another project: agent / terminal show "nothing open here" at once
+  const sel = shared("pqmux.project");
+  const away = Boolean(sel) && tab && tabProject(tab.id, shared("pqmux.roots") || []) !== sel;
+  const tp = tab && !away ? tabPanes(tab.id) : { all: [], agents: [], shells: [] };
+  const child = away && (view === "agent" || view === "terminal") ? "noproject" : childFor(view, tp);
   run("layout.select", { stack: "view", child });
   if (child === "terminal") { const a = terminalBlock(); if (a) run("pane.focus", { terminal: a }); }
   if (child === "agent") { const a = focused()?.agent || tp.agents[0]?.terminal; if (a) run("agent.focus", { terminal: a }); }
@@ -588,6 +595,7 @@ export default class PqMultiplexer extends View {
   init(_props, cx) {
     this.panel = props()?.overlay && !props()?.panel ? "menu" : props()?.panel || "projects";
     if (this.panel === "menu") { this.at = -1; this.handle = cx.focus_handle(); this.handle.focus(); return; }
+    if (this.panel === "newproject") return this.initNewProject(cx);
     this.projects = [];
     this.features = {};      // root -> [feature]
     this.history = {};       // root -> [past session] from pqmux-history
@@ -608,10 +616,25 @@ export default class PqMultiplexer extends View {
       cx.timer.every(3000, (cx) => { if (window()?.visible !== false) this.pollSessions(cx); });
       this.nudged = {};
       cx.timer.every(1000, () => this.watchAttention());
+      // a project made in the New project dialog: list it, show it, start its agent
+      cx.timer.every(250, (cx) => {
+        const c = shared("pqmux.created");
+        if (!c || c.at === this.createdAt) return;
+        this.createdAt = c.at;
+        cx.spawn(async (cx) => {
+          const list = await call("projects");
+          if (Array.isArray(list)) { this.projects = list; cx.notify(); }
+          selectProject(c.path);
+          const main = { root: c.path, name: "main", path: c.path, branch: "main", main: true };
+          setShared("pqmux.ws", main);
+          if (c.start) launchIn(main, "agent", null, c.task || null);
+        });
+      });
       // keys: cmd-j (keys.json "pqmultiplexer.next") jumps to the agent that needs you most
       cx.spawn(async () => {
         for (;;) {
           const c = await nextCommand();
+          if (c === "new-project") openNewProject();
           if (c === "next") { const top = attention(Date.now() / 1000)[0]; if (top) jumpTo(top.x); else notify({ title: "Nobody needs you", body: "No agent is waiting.", timeout: 2500 }); }
         }
       });
@@ -911,6 +934,7 @@ export default class PqMultiplexer extends View {
     if (this.panel === "overview") return this.renderOverview(t);
     if (this.panel === "review") return this.renderReview(t, cx);
     if (this.panel === "menu") return this.renderMenu(t);
+    if (this.panel === "newproject") return this.renderNewProject(t);
     return this.renderProjects(t);
   }
 
@@ -976,7 +1000,11 @@ export default class PqMultiplexer extends View {
       .when(otherRows.length > 0, (el) => el
         .child(this.heading(t, "Other sessions", div().text_color(t.dim).opacity(0.8).child(String(otherRows.length))))
         .child(v_flex().px(6).pb(6).gap(1).children(otherRows)))
-      .child(this.heading(t, "Projects", div().text_color(t.dim).opacity(0.8).child(String(rows.length))))
+      .child(this.heading(t, "Projects", h_flex().gap(6).items_center()
+        .child(div().text_color(t.dim).opacity(0.8).child(String(rows.length)))
+        .child(div().id("cp-new-project").px(6).rounded(5).text_size(15).text_color(t.dim).cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("New project: folder, git, optional GitHub repo")
+          .on_click(() => openNewProject()).child("+"))))
       .child(v_flex().id("cp-projects").flex_1().min_h(0).px(6).pb(8).gap(1).overflow_y_scrollbar().children(rows.map((r) => {
         const [kind, rem] = groupCache(r.ss, now);
         const right = kind ? cacheText(kind, rem) : ago(r.last, now);
@@ -1180,6 +1208,112 @@ export default class PqMultiplexer extends View {
     const child = away && (v === "agent" || v === "terminal") ? "noproject" : childFor(v, tp);
     if (now !== child) run("layout.select", { stack: "view", child });
     this.lastChild = child;
+  }
+
+  // ------------------------------------------------------------- New project dialog
+  initNewProject(cx) {
+    this.np = { parent: null, roots: [], gh: false, login: null, readme: true, claude_md: true, gitignore: "macos",
+      remote: "none", visibility: "private", start: true, busy: false, error: null };
+    this.npName = InputState.new({ value: "", placeholder: "my-project" });
+    this.npDesc = InputState.new({ value: "", placeholder: "What it is (optional): README, CLAUDE.md, GitHub" });
+    this.npUrl = InputState.new({ value: "", placeholder: "git@github.com:you/repo.git" });
+    this.npTask = InputState.new({ value: "", placeholder: "First message for Claude (optional)" });
+    this.npName.on("change", (_e, cx) => cx.notify());
+    this.npName.on("submit", (_e, cx) => this.createProject(cx));
+    this.npName.focus();
+    cx.spawn(async (cx) => {
+      const g = await call("gh-user");
+      if (g) {
+        Object.assign(this.np, { gh: g.gh, login: g.login, roots: g.roots || [] });
+        this.np.parent = this.np.parent || (g.roots || [])[0] || g.home;
+        this.home = g.home;
+        cx.notify();
+      }
+    });
+  }
+
+  pickParent(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const start = this.np.parent || home();
+        const r = await exec("osascript", ["-e", `POSIX path of (choose folder with prompt "Where should the new project folder go?" default location (POSIX file ${JSON.stringify(start)}))`], { timeout: 600000 });
+        const dir = (r.stdout || "").trim().replace(/\/$/, "");
+        if (r.code === 0 && dir) { this.np.parent = dir; cx.notify(); }
+      } catch (e) {}
+    });
+  }
+
+  createProject(cx) {
+    const np = this.np;
+    const name = this.npName.value().trim();
+    if (np.busy) return;
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) { np.error = "Name: letters, digits, dot, dash and underscore only"; cx.notify(); return; }
+    if (!np.parent) { np.error = "Pick a location"; cx.notify(); return; }
+    if (np.remote === "url" && !this.npUrl.value().trim()) { np.error = "Enter the remote's URL"; cx.notify(); return; }
+    np.busy = true; np.error = null; cx.notify();
+    const spec = { parent: np.parent, name, description: this.npDesc.value().trim(), readme: np.readme, claude_md: np.claude_md,
+      gitignore: np.gitignore, remote: np.remote === "url" ? "url" : np.remote === "none" ? "none" : "github",
+      visibility: np.remote === "public" ? "public" : "private", url: this.npUrl.value().trim() };
+    cx.spawn(async (cx) => {
+      const r = await call("new-project", JSON.stringify(spec));
+      np.busy = false;
+      if (!r || r.error) { np.error = r?.error || "pqmultiplexer.py did not answer"; cx.notify(); return; }
+      setShared("pqmux.created", { path: r.path, at: Date.now(), start: np.start, task: this.npTask.value().trim() });
+      notify({ title: `Project ${r.name}`, level: r.notes?.some((n) => /fail|not made|not found/.test(n)) ? "warning" : "success", timeout: 8000,
+        body: [r.path.replace(home(), "~"), r.web || "", ...(r.notes || [])].filter(Boolean).join(" · ") });
+      closeOverlay(props().overlay);
+    });
+  }
+
+  renderNewProject(t) {
+    const np = this.np;
+    const tilde = (p) => (p && home() && p.startsWith(home()) ? "~" + p.slice(home().length) : p || "");
+    const label = (x) => div().pt(12).pb(5).text_size(11.5).font_medium().text_color(t.dim).child(x);
+    const chip = (id, text, on, fn, tip) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(7).cursor_pointer()
+      .border_1().border_color(on ? t.accent : t.border).when(on, (el) => el.bg(t.selected)).hover((s) => s.bg(on ? t.selected : t.hover))
+      .text_size(12).text_color(on ? t.foreground : t.muted).when(Boolean(tip), (el) => el.tooltip(tip))
+      .on_click((_e, cx) => { fn(cx); cx.notify(); }).child(text);
+    const check = (id, text, key, tip) => chip(id, `${np[key] ? "✓ " : ""}${text}`, np[key], () => { np[key] = !np[key]; }, tip);
+    const field = (state) => Input.new(state).h(30).px(8).rounded(7).border_1().border_color(t.border).bg(t.background).text_size(12.5).text_color(t.foreground);
+    const name = this.npName.value().trim();
+    const where = np.parent ? `${tilde(np.parent)}/${name || "…"}` : "…";
+    const btn = (id, text, solid, fn) => h_flex().id(id).h(30).px(14).flex_none().items_center().rounded(7).cursor_pointer()
+      .when(solid, (el) => el.bg(t.accent).text_color(t.background || "#fff")).when(!solid, (el) => el.border_1().border_color(t.border).text_color(t.foreground))
+      .when(solid && np.busy, (el) => el.opacity(0.6))
+      .hover((s) => s.opacity(0.85)).on_click((_e, cx) => fn(cx)).child(text);
+    const roots = [...new Set([...(np.roots || []), ...(np.parent ? [np.parent] : [])])];
+    return v_flex().id("np").size_full().p(20).bg(t.popover).text_size(12.5).text_color(t.foreground).overflow_y_scrollbar()
+      .on_key_down((e) => { if (e.key === "escape") closeOverlay(props().overlay); })
+      .child(div().text_size(16).font_semibold().child("New project"))
+      .child(label("Name")).child(field(this.npName))
+      .child(label("Description")).child(field(this.npDesc))
+      .child(label("Location"))
+      .child(h_flex().gap(6).flex_wrap().children(roots.map((r, i) => chip(`np-root-${i}`, tilde(r), np.parent === r, () => { np.parent = r; })))
+        .child(chip("np-pick", "Choose folder…", false, (cx) => this.pickParent(cx), "Pick any folder (it is added to the project folders)")))
+      .child(div().pt(6).text_size(11.5).text_color(t.dim).child(`Creates ${where} · git, branch main`))
+      .child(label("Start with"))
+      .child(h_flex().gap(6).flex_wrap()
+        .child(check("np-readme", "README.md", "readme"))
+        .child(check("np-claude", "CLAUDE.md", "claude_md", "Project instructions for Claude, to fill in")))
+      .child(div().pt(8).text_size(11.5).text_color(t.dim).child(".gitignore"))
+      .child(h_flex().pt(4).gap(6).flex_wrap().children(["none", "macos", "node", "python", "go", "rust"].map((g) =>
+        chip(`np-gi-${g}`, { none: "None", macos: "macOS only", node: "Node", python: "Python", go: "Go", rust: "Rust" }[g], np.gitignore === g, () => { np.gitignore = g; }))))
+      .child(label(`Remote${np.login ? ` · GitHub as ${np.login}` : np.gh ? " · gh is not signed in" : ""}`))
+      .child(h_flex().gap(6).flex_wrap()
+        .child(chip("np-r-none", "None (local only)", np.remote === "none", () => { np.remote = "none"; }))
+        .when(np.gh && Boolean(np.login), (el) => el
+          .child(chip("np-r-priv", "New GitHub repo · private", np.remote === "private", () => { np.remote = "private"; }, "gh repo create --private, then push"))
+          .child(chip("np-r-pub", "New GitHub repo · public", np.remote === "public", () => { np.remote = "public"; }, "gh repo create --public, then push")))
+        .child(chip("np-r-url", "Existing remote URL", np.remote === "url", () => { np.remote = "url"; this.npUrl.focus(); }, "Sets origin and pushes main")))
+      .when(np.remote === "url", (el) => el.child(div().pt(6).child(field(this.npUrl))))
+      .child(label("Then"))
+      .child(h_flex().gap(6).child(check("np-start", "Start Claude in it", "start")))
+      .when(np.start, (el) => el.child(div().pt(6).child(field(this.npTask))))
+      .when(Boolean(np.error), (el) => el.child(div().pt(12).text_size(12).text_color(t.blocked).child(np.error)))
+      .child(div().flex_1().min_h(16))
+      .child(h_flex().pt(14).gap(8).justify_end()
+        .child(btn("np-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
+        .child(btn("np-create", np.busy ? "Creating…" : "Create project", true, (cx) => this.createProject(cx))));
   }
 
   renderMenu(t) {
