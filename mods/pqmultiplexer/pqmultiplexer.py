@@ -487,7 +487,130 @@ def overview(path):
     agents_md = [n for n in ("CLAUDE.md", "AGENTS.md", ".claude/CLAUDE.md") if (P / n).exists()]
     out({"path": path, "readme": text, "readme_path": str(readme) if readme else None,
          "scripts": discover_scripts(path), "agent_docs": agents_md, "setup": install_cmd(path),
-         "handoff": newest_handoff(path), "web": web_url(path)})
+         "handoff": newest_handoff(path), "web": web_url(path),
+         "shots": [x for x in (cache_image(f, path) for f in root_shots(path)) if x],
+         "readme_parts": readme_parts(text, readme.parent if readme else P, path)})
+
+
+# ------------------------------------------------------------------ images (screenshots, README pictures)
+# The app only shows images from its config folder, so they are copied to cache/pqmux-images.
+IMAGES = APP / "cache" / "pqmux-images"
+IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico")
+SHOT_RE = re.compile(r"^(screenshot|screen-?shot|preview|demo|screen)[\w .-]*\.(png|jpe?g|gif|webp)$", re.I)
+BADGE_RE = re.compile(r"shields\.io|badge|badgen\.net|travis-ci|codecov|circleci|/actions/workflows/|img\.buymeacoffee|ko-fi", re.I)
+
+
+def root_shots(path):
+    """screenshots in the project root (screenshot*.png, preview.png, demo.gif ...), also in screenshots/"""
+    P, out = Path(path), []
+    for d in (P, P / "screenshots", P / "screenshot"):
+        try:
+            out += sorted(str(f) for f in d.iterdir() if f.is_file() and (d != P or SHOT_RE.match(f.name))
+                          and f.suffix.lower() in IMG_EXT)
+        except OSError:
+            pass
+    return out[:12]
+
+
+def image_size(f):
+    if f.suffix.lower() == ".svg":
+        try:
+            head = f.read_text(errors="replace")[:4000]
+        except OSError:
+            return None
+        w, h = re.search(r'\bwidth="([\d.]+)', head), re.search(r'\bheight="([\d.]+)', head)
+        if w and h:
+            return [float(w.group(1)), float(h.group(1))]
+        vb = re.search(r'viewBox="[\d.\s-]*?([\d.]+)\s+([\d.]+)"', head)
+        return [float(vb.group(1)), float(vb.group(2))] if vb else None
+    r = run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", str(f)], timeout=20)
+    m = re.findall(r"pixel(?:Width|Height): (\d+)", r.stdout if r else "")
+    return [int(m[0]), int(m[1])] if len(m) == 2 else None
+
+
+def cache_image(src, root, alt=""):
+    """copy a local file or download a URL into the app's cache: {src, alt, w, h} (src relative to the app)"""
+    IMAGES.mkdir(parents=True, exist_ok=True)
+    remote = src.startswith(("http://", "https://"))
+    try:
+        if remote:
+            key = src
+        else:
+            st = Path(src).stat()
+            key = f"{src}|{st.st_mtime_ns}|{st.st_size}"
+    except OSError:
+        return None
+    import hashlib
+    ext = Path(src.split("?")[0]).suffix.lower()
+    ico = ext == ".ico"
+    ext = ext if ext in IMG_EXT and not ico else ".png"
+    dst = IMAGES / (hashlib.sha1(key.encode()).hexdigest()[:16] + ext)
+    meta = dst.with_suffix(dst.suffix + ".json")
+    if not dst.exists():
+        if remote:
+            r = run(["curl", "-sfL", "--max-time", "10", "--max-filesize", "8000000", "-o", str(dst), src], timeout=20)
+            if not r or r.returncode != 0 or not dst.exists():
+                dst.unlink(missing_ok=True)
+                return None
+        else:
+            try:
+                if Path(src).stat().st_size > 15_000_000:
+                    return None
+                dst.write_bytes(Path(src).read_bytes())
+            except OSError:
+                return None
+        if ico:   # the app can't show .ico: convert in place
+            r = run(["sips", "-s", "format", "png", str(dst), "--out", str(dst)], timeout=20)
+            if not r or r.returncode != 0:
+                dst.unlink(missing_ok=True)
+                return None
+    try:
+        size = json.loads(meta.read_text())
+    except (OSError, ValueError):
+        size = image_size(dst)
+        meta.write_text(json.dumps(size))
+    if not size:
+        return None
+    return {"src": str(dst.relative_to(APP)), "alt": alt or Path(src.split("?")[0]).name, "w": size[0], "h": size[1],
+            "name": os.path.relpath(src, root) if not remote else src}
+
+
+IMG_MD = re.compile(r"\[!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)\]\([^)]*\)"   # [![alt](img)](link)
+                    r"|!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)"               # ![alt](img)
+                    r"|<img\b[^>]*?\bsrc=[\"']([^\"']+)[\"'][^>]*>", re.I)                         # <img src=...>
+
+
+def readme_parts(text, base_dir, root):
+    """the README split at its pictures: [{md}, {img: {...}}, ...]; badges stay out"""
+    parts, pos, found = [], 0, 0
+    for m in IMG_MD.finditer(text or ""):
+        alt = m.group(1) if m.group(2) else m.group(3) or ""
+        src = m.group(2) or m.group(4) or m.group(5)
+        if not src or BADGE_RE.search(src) or src.startswith("data:") or found >= 20:
+            img = None
+        else:
+            if not src.startswith(("http://", "https://")):
+                src = str((base_dir / src.split("#")[0].split("?")[0]).resolve())
+            img = cache_image(src, root, alt)
+        before = text[pos:m.start()]
+        if img:
+            found += 1
+            if before.strip():
+                parts.append({"md": before})
+            parts.append({"img": img})
+        elif before:
+            parts.append({"md": before})
+        pos = m.end()
+    if (text or "")[pos:].strip():
+        parts.append({"md": text[pos:]})
+    # merge neighbouring text parts (badges removed between them)
+    out = []
+    for x in parts:
+        if "md" in x and out and "md" in out[-1]:
+            out[-1]["md"] += x["md"]
+        else:
+            out.append(x)
+    return out
 
 
 def web_url(path):

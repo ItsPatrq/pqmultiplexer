@@ -1214,6 +1214,17 @@ export default class PqMultiplexer extends View {
     if (!ws) return v_flex().size_full().items_center().justify_center().text_size(13).text_color(t.muted).child("Pick a workstream");
     const o = this.ov[ws.path];
     const now = this.now;
+    // pictures: shown at their size (retina screenshots at half), at most maxW wide; click opens the file
+    const picture = (x, id, maxW) => {
+      const w0 = x.w >= 1400 ? x.w / 2 : x.w;
+      const w = Math.max(16, Math.min(maxW, w0)), h = Math.round(w * x.h / x.w);
+      return div().id(id).flex_none().w(w).h(h).rounded(6).overflow_hidden().border_1().border_color(t.border).cursor_pointer()
+        .tooltip(`${x.alt || x.name} · ${x.w}×${x.h} · click to open`)
+        .on_click((_e, cx) => cx.spawn(async () => { try { await exec("open", [`${home()}/.config/herdr-app/${x.src}`]); } catch (e) {} }))
+        .child(image(x.src).w(w).h(h));
+    };
+    const inReadme = new Set((o?.readme_parts || []).filter((p) => p.img).map((p) => p.img.src));
+    const shots = (o?.shots || []).filter((x) => !inReadme.has(x.src));
     const section = (title, extra) => h_flex().pt(18).pb(6).items_center().justify_between()
       .text_size(11.5).font_medium().text_color(t.dim).child(title).when(extra != null, (el) => el.child(extra));
     const btn = (id, label, solid, fn, tip) => h_flex().id(id).h(28).px(12).flex_none().items_center().rounded(7).cursor_pointer()
@@ -1284,9 +1295,13 @@ export default class PqMultiplexer extends View {
       .child(section("History", String(hist.length)))
       .when(!hist.length, (el) => el.child(div().text_size(12).text_color(t.dim).child(this.history[ws.root] ? "no sessions in this workstream yet" : "reading…")))
       .children(histRows)
+      .when(shots.length > 0, (el) => el.child(section("Screenshots", shots.map((x) => x.name).join(", ")))
+        .child(v_flex().gap(10).pb(6).children(shots.map((x, i) => picture(x, `ov-shot-${i}`, 760)))))
       .child(section("README", o?.readme_path ? base(o.readme_path) : null))
-      .when(Boolean(o?.readme), (el) => el.child(div().p(16).rounded(8).bg(t.surface).border_1().border_color(t.border)
-        .child(TextView.markdown(`ov-readme-${ws.path}`, o.readme).text_size(13))))
+      .when(Boolean(o?.readme), (el) => el.child(v_flex().p(16).gap(8).rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .children((o.readme_parts?.length ? o.readme_parts : [{ md: o.readme }]).map((part, i) => part.img
+          ? picture(part.img, `ov-rimg-${i}`, 720)
+          : TextView.markdown(`ov-readme-${ws.path}-${i}`, part.md).text_size(13)))))
       .when(Boolean(o) && !o.readme, (el) => el.child(div().text_size(12).text_color(t.dim).child("No README.")));
   }
 
