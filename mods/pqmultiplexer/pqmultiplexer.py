@@ -11,6 +11,7 @@
   pqmultiplexer.py delete-branch <root> <branch> git branch -d (only when merged)
   pqmultiplexer.py review <path> <base>          files changed since the fork from <base> (+ uncommitted)
   pqmultiplexer.py review-diff <path> <base> <file>  that file's diff
+  pqmultiplexer.py prs <root>               pull requests by branch + default-branch CI (gh)
 
 Workstream notes (task, start commit) live in <repo>/.git/pqmux/workstreams.json.
 Ports: a linked worktree gets a block of 10 ports (same formula as ~/.local/bin/sclaude).
@@ -45,6 +46,13 @@ ROOTS = [os.path.expanduser(r).rstrip("/") for r in CFG["roots"]]
 
 def out(obj):
     print(json.dumps(obj))
+
+
+def write_atomic(path, text):
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text)
+    tmp.replace(path)
 
 
 def run(args, cwd=None, timeout=10):
@@ -720,6 +728,71 @@ def read_transcript(path):
     return info
 
 
+def step_of(b):
+    """A tool call as one short line: Bash `npm test`, Edit main.js, Grep "foo"..."""
+    name, i = b.get("name") or "tool", b.get("input") or {}
+    arg = i.get("description") or i.get("command") or i.get("file_path") or i.get("path") or i.get("pattern") \
+        or i.get("url") or i.get("query") or i.get("prompt") or i.get("skill") or ""
+    if isinstance(arg, str) and arg.startswith(str(HOME) + "/"):
+        arg = "~/" + arg[len(str(HOME)) + 1:]
+    if name in ("Edit", "Write", "Read", "MultiEdit", "NotebookEdit") and isinstance(arg, str):
+        arg = arg.rsplit("/", 1)[-1]
+    return {"tool": name, "arg": " ".join(str(arg).split())[:160]}
+
+
+def activity(sid):
+    """The current turn of a conversation: the prompt, its steps so far, Claude's latest words, todos."""
+    files = glob.glob(str(CLAUDE / "projects" / "*" / f"{sid}.jsonl"))
+    if not files:
+        return None
+    try:
+        size = os.path.getsize(files[0])
+        with open(files[0], "rb") as f:
+            f.seek(max(0, size - 3_000_000))
+            lines = f.read().split(b"\n")
+    except OSError:
+        return None
+    turn, todos = [], None
+    prompt = None
+    for raw in reversed(lines):
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        t = d.get("type")
+        if t not in ("user", "assistant") or d.get("isMeta"):
+            continue
+        c = (d.get("message") or {}).get("content")
+        blocks = c if isinstance(c, list) else [{"type": "text", "text": c or ""}]
+        blocks = [b for b in blocks if isinstance(b, dict)]
+        if todos is None and t == "assistant":
+            for b in blocks:
+                if b.get("type") == "tool_use" and b.get("name") == "TodoWrite":
+                    todos = [{"text": x.get("content") or "", "state": x.get("status") or "pending"}
+                             for x in (b.get("input") or {}).get("todos") or []]
+        if prompt is None:
+            if t == "user" and not d.get("isSidechain") and not any(b.get("type") == "tool_result" for b in blocks):
+                text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+                if text and not text.startswith("<"):   # skip command / hook wrappers
+                    try:
+                        at = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+                    except (KeyError, ValueError):
+                        at = None
+                    prompt = {"text": text[:1500], "at": at}
+            elif t == "assistant" and not d.get("isSidechain"):
+                turn.append(blocks)
+        if prompt is not None and todos is not None:
+            break
+    steps, said = [], None
+    for blocks in reversed(turn):   # oldest first
+        for b in blocks:
+            if b.get("type") == "tool_use" and b.get("name") != "TodoWrite":
+                steps.append(step_of(b))
+            elif b.get("type") == "text" and b.get("text", "").strip():
+                said = " ".join(b["text"].split())[-400:]
+    return {"prompt": prompt, "steps": steps[-8:], "count": len(steps), "said": said, "todos": todos or []}
+
+
 # Claude Code's status line (~/.claude/statusline.sh) saves its input here when it runs in Herdr
 STATUS = CLAUDE / "pqmux-status"
 
@@ -740,23 +813,127 @@ def status_of(sid):
 
 
 def usage():
-    """account-wide 5 h / 7 d limits: each from the newest status-line update that has it
-    (Claude Code leaves a window out of some updates)"""
-    files = sorted(STATUS.glob("*.json"), key=lambda f: f.stat().st_mtime, reverse=True) if STATUS.is_dir() else []
-    now, out = time.time(), {}
-    for f in files[:20]:
+    """account-wide 5 h / 7 d limits from every session's last status-line update. Each session's
+    file is a snapshot from its own last reply, so they disagree; within one window (same reset
+    time) usage only grows, so the highest percentage of the newest window is the current one.
+    A window whose reset passed with no newer report: {key}_after = that reset time (the row stays,
+    marked as reset, instead of disappearing)."""
+    now, best, newest = time.time(), {}, None
+    for f in STATUS.glob("*.json") if STATUS.is_dir() else []:
         try:
             rl = json.loads(f.read_text()).get("rate_limits") or {}
+            newest = max(newest or 0, f.stat().st_mtime)
         except (OSError, ValueError):
             continue
         for key, name in (("five", "five_hour"), ("week", "seven_day")):
             w = rl.get(name) or {}
-            if f"{key}_pct" not in out and w.get("used_percentage") is not None and (w.get("resets_at") or now + 1) > now:
-                out[f"{key}_pct"], out[f"{key}_reset"] = w["used_percentage"], w.get("resets_at")
-        out.setdefault("at", f.stat().st_mtime)
-        if "five_pct" in out and "week_pct" in out:
-            break
-    return out if ("five_pct" in out or "week_pct" in out) else None
+            if w.get("used_percentage") is None or not w.get("resets_at"):
+                continue
+            cur = best.get(key)
+            cand = (w["resets_at"], w["used_percentage"])
+            if not cur or cand > cur:   # later window first, then higher usage in the same window
+                best[key] = cand
+    out = {"at": newest} if newest else {}
+    for key, (reset, pct) in best.items():
+        if reset > now:
+            out[f"{key}_pct"], out[f"{key}_reset"] = pct, reset
+        else:
+            out[f"{key}_after"] = reset
+    return out if len(out) > 1 else None
+
+
+# ------------------------------------------------------------------ which conversation a Claude process holds
+TXCACHE = Path(HOME) / ".config/herdr-app/cache/pqmux-tx.json"
+
+
+def history_module():
+    """pqmux-history (installed copy, else this repo's): it owns the rule for which conversation a
+    running Claude process holds (hook reports, pid files), so the panel and History agree"""
+    import importlib.machinery
+    import importlib.util
+    for f in (Path(HOME) / ".local/bin/pqmux-history", Path(__file__).resolve().parents[2] / "bin/pqmux-history"):
+        if f.exists():
+            loader = importlib.machinery.SourceFileLoader("pqmux_history", str(f))
+            spec = importlib.util.spec_from_loader("pqmux_history", loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            return mod
+    return None
+
+
+def first_stamp(path):
+    """time of a transcript's first entry (when its conversation began)"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for _, raw in zip(range(40), fh):
+                try:
+                    ts = json.loads(raw).get("timestamp")
+                except ValueError:
+                    continue
+                if ts:
+                    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except OSError:
+        pass
+    return None
+
+
+RESUME = re.compile(r"(?:--resume|-r|--session-id)(?:=|\s+)([0-9a-f]{8}-[0-9a-f-]{27})")
+
+
+def session_of(sess, hook, argline, cwd, claimed, tx):
+    """(session id, how it was found) for one Claude process, most reliable first:
+    1. its own hook report (it fires on start, /clear, /resume, every prompt);
+    2. the pid file's sessionId when that transcript exists (a parked job: the job's pid file);
+    3. the id passed with --resume / --session-id on its command line;
+    4. an unclaimed transcript in its folder that this process began (first entry after it
+       started). Never an older transcript that was merely written to later (a session that
+       exited after this one started, a summary line): that showed a fresh agent as an old
+       conversation, and offered the live one for resume again.
+    None: a new agent with no conversation yet. tx: session id -> transcript path."""
+    for sid, how in ((hook.get("session"), "hook"), (sess.get("sessionId"), "pidfile")):
+        if sid in tx:
+            return sid, how
+    m = RESUME.search(argline or "")
+    if m and m.group(1) in tx:
+        return m.group(1), "argv"
+    started = (sess.get("startedAt") or 0) / 1000
+    folders = {enc(c) for c in (sess.get("cwd"), cwd) if c}
+    cands = [f for sid, f in tx.items() if started and sid not in claimed and Path(f).parent.name in folders
+             and os.path.getmtime(f) >= started and (first_stamp(f) or 0) >= started - 5]
+    return (Path(max(cands, key=os.path.getmtime)).stem, "folder") if cands else (None, None)
+
+
+class TxCache:
+    """read_transcript results by path, re-read only when a transcript changed (up to 1.5 MB each)"""
+
+    def __init__(self):
+        try:
+            self.data = json.loads(TXCACHE.read_text())
+        except (OSError, ValueError):
+            self.data = {}
+        self.dirty = False
+
+    def info(self, path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return {}
+        hit = self.data.get(path)
+        if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+            return hit[2]
+        info = read_transcript(path)
+        self.data[path] = [st.st_mtime, st.st_size, info]
+        self.dirty = True
+        return info
+
+    def save(self):
+        if not self.dirty:
+            return
+        try:
+            TXCACHE.parent.mkdir(parents=True, exist_ok=True)
+            write_atomic(TXCACHE, json.dumps(dict(sorted(self.data.items(), key=lambda kv: -kv[1][0])[:60])))
+        except OSError:
+            pass
 
 
 def sessions():
@@ -768,20 +945,20 @@ def sessions():
     if isinstance(terms, dict):
         terms = terms.get("terminals") or []
     terms = [t for t in terms if (t.get("agent") or "").startswith("claude") and t.get("state") == "live"]
-    ps = run(["ps", "-axo", "pid=,ppid="])
-    kids = {}
+    ps = run(["ps", "-axo", "pid=,ppid=,args="])
+    kids, args = {}, {}
     for line in (ps.stdout if ps else "").splitlines():
-        p = line.split()
-        if len(p) == 2:
+        p = line.split(None, 2)
+        if len(p) >= 2 and p[0].isdigit() and p[1].isdigit():
             kids.setdefault(int(p[1]), []).append(int(p[0]))
-    claimed = set()  # transcripts named by live Claude processes
-    for f in glob.glob(str(CLAUDE / "sessions" / "*.json")):
-        try:
-            sid = json.loads(Path(f).read_text()).get("sessionId")
-        except (OSError, ValueError):
-            continue
-        if sid:
-            claimed.add(sid)
+            args[int(p[0])] = p[2] if len(p) > 2 else ""
+    H = history_module()
+    pidfiles = H.pid_files() if H else {}
+    hooks = H.hook_records() if H else {}
+    live = H.live_ids() if H else set()
+    jobs = {d["jobId"]: d for d in pidfiles.values() if d.get("jobId")}  # where a parked conversation went on
+    tx = {Path(f).stem: f for f in sorted(glob.glob(str(CLAUDE / "projects" / "*" / "*.jsonl")), key=os.path.getmtime)}
+    cache = TxCache()
     result = {}
     for t in terms:
         g = run([HC, "get", t["address"], "--json"])
@@ -791,48 +968,38 @@ def sessions():
             info = {}
         fg = (info.get("foreground") or {}).get("pid") or info.get("pid")
         # the Claude process: the foreground pid or one of its descendants (sclaude wraps it)
-        stack, sess = [fg] if fg else [], None
-        while stack and not sess:
+        stack, cpid = [fg] if fg else [], None
+        while stack and not cpid:
             pid = stack.pop()
-            f = CLAUDE / "sessions" / f"{pid}.json"
-            if f.exists():
-                try:
-                    sess = json.loads(f.read_text())
-                except ValueError:
-                    pass
+            cpid = pid if pid in pidfiles else None
             stack.extend(kids.get(pid, []))
+        sess = pidfiles.get(cpid) or {}
+        if sess.get("parkedJobId") in jobs:  # the conversation moved to a background process
+            sess = jobs[sess["parkedJobId"]]
+            cpid = sess.get("pid")
         cwd = (info.get("foreground") or {}).get("cwd") or t.get("cwd")
-        # The pid file keeps the id the process started with; a resumed or compacted
-        # conversation continues in a new transcript. Take the newest of: the named one,
-        # and unclaimed transcripts in the session's folder written since it started.
-        cands = []
-        own = (sess or {}).get("sessionId")
-        parked = (sess or {}).get("parkedJobId")  # conversation moved to a background process
-        if parked:
-            own = next((c for c in claimed if c.startswith(parked)), own)
-        if own:
-            cands += glob.glob(str(CLAUDE / "projects" / "*" / f"{own}.jsonl"))
-        started = ((sess or {}).get("startedAt") or 0) / 1000
-        for folder in {c for c in ((sess or {}).get("cwd"), cwd) if c}:
-            for f in glob.glob(str(CLAUDE / "projects" / enc(folder) / "*.jsonl")):
-                if (Path(f).stem not in claimed or Path(f).stem == own) and os.path.getmtime(f) >= started:
-                    cands.append(f)
-        tx = max(cands, key=os.path.getmtime) if cands else None
-        ti = read_transcript(tx) if tx else {}
+        hook = hooks.get(cpid) or {}
+        sid, how = session_of(sess, hook, args.get(cpid, ""), cwd, live, tx)
+        ti = cache.info(tx[sid]) if sid else {}
+        hook = hook if hook.get("session") == sid else {}
         result[t["address"]] = {
-            "id": Path(tx).stem if tx else None,
-            "name": (sess or {}).get("name") or t["address"], "cwd": cwd, "work_cwds": ti.get("work_cwds") or [],
+            "id": sid, "id_from": how, "hook": hook.get("state"), "hook_at": hook.get("at"),
+            # Claude's own process state: busy / idle / shell (waits for a background shell command)
+            "proc": sess.get("status"),
+            "name": sess.get("name") or t["address"], "cwd": cwd, "work_cwds": ti.get("work_cwds") or [],
             "title": info.get("title") or ti.get("title") or "",
             "last_api": ti.get("last_api"), "ttl": ti.get("ttl") or CFG["default_ttl"],
             "ttl_known": bool(ti.get("ttl")), "hit": ti.get("hit"), "ctx": ti.get("ctx"),
             "asks": bool(ti.get("asks")), "last_text": ti.get("last_text"),
-            **status_of(Path(tx).stem if tx else None),
+            **status_of(sid),
             "status": (info.get("status") or {}).get("state") or t.get("status"),
         }
+    cache.save()
     result["_usage"] = usage()
+    result["_live"] = sorted(live)  # every conversation a running Claude holds (in Herdr or not)
     if CFG.get("only_roots"):  # hide Claude sessions outside the project roots (screenshots, demos)
         inside = lambda c: any(c == r or c.startswith(r + "/") for r in ROOTS)
-        result = {k: v for k, v in result.items() if k == "_usage" or any(inside(c) for c in [v["cwd"] or ""] + v["work_cwds"])}
+        result = {k: v for k, v in result.items() if k.startswith("_") or any(inside(c) for c in [v["cwd"] or ""] + v["work_cwds"])}
     out(result)
 
 
@@ -947,6 +1114,72 @@ def new_project(spec):
     out({"path": path, "name": name, "web": web, "notes": notes})
 
 
+# ------------------------------------------------------------------ pull requests and CI (gh)
+FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}
+
+
+def ci_state(failed, pending, total):
+    return "fail" if failed else "pending" if pending else "pass" if total else "none"
+
+
+def checks_of(rollup):
+    """a PR's checks: {state: pass|fail|pending|none, failed: [names], total}"""
+    failed, pending = [], 0
+    for c in rollup or []:
+        name = c.get("name") or c.get("context") or c.get("workflowName") or "check"
+        if c.get("__typename") == "StatusContext":
+            st = (c.get("state") or "").upper()
+            failed += [name] if st in FAILED else []
+            pending += st in ("PENDING", "EXPECTED")
+        elif (c.get("status") or "").upper() != "COMPLETED":
+            pending += 1
+        elif (c.get("conclusion") or "").upper() in FAILED:
+            failed.append(name)
+    return {"state": ci_state(failed, pending, len(rollup or [])), "failed": failed[:6], "total": len(rollup or [])}
+
+
+def gh_json(gh, root, *args, timeout=25):
+    r = run([gh, *args], cwd=root, timeout=timeout)
+    try:
+        return json.loads(r.stdout) if r and r.returncode == 0 else None
+    except ValueError:
+        return None
+
+
+def prs(root):
+    """pull requests of the repo by branch, the default branch's newest CI run, and the worktree
+    each branch is checked out in. {"error": ...} without gh or a GitHub remote. Not cached here:
+    the panel asks at most every 90 s."""
+    from concurrent.futures import ThreadPoolExecutor
+    gh = tool("gh")
+    remote = (git(root, "remote", "get-url", "origin") or "").strip()
+    if not gh or "github.com" not in remote:
+        return out({"error": "no gh" if not gh else "no GitHub remote", "branches": {}})
+    dflt = (git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "origin/main").strip().split("/", 1)[-1]
+    with ThreadPoolExecutor(2) as pool:  # the two gh calls don't wait on each other
+        items_f = pool.submit(gh_json, gh, root, "pr", "list", "--state", "all", "--limit", "40", "--json",
+                              "number,title,state,headRefName,url,isDraft,reviewDecision,statusCheckRollup,updatedAt")
+        runs_f = pool.submit(gh_json, gh, root, "run", "list", "--branch", dflt, "--limit", "5", "--json",
+                             "status,conclusion,url,workflowName,headSha", timeout=20)
+        items, runs = items_f.result(), runs_f.result() or []
+    res = {"branches": {}, "main": None, "worktrees": {f["branch"]: f for f in list_features(root) if f.get("branch")}}
+    if items is None:
+        res["error"] = "gh pr list failed"
+    for pr in sorted(items or [], key=lambda x: x.get("updatedAt") or ""):
+        prev = res["branches"].get(pr.get("headRefName"))
+        if prev and prev["state"] == "OPEN" and pr.get("state") != "OPEN":
+            continue  # an open PR wins over older closed ones
+        res["branches"][pr.get("headRefName")] = {
+            "number": pr["number"], "title": pr.get("title"), "state": pr.get("state"), "url": pr.get("url"),
+            "draft": pr.get("isDraft"), "review": pr.get("reviewDecision") or None, "checks": checks_of(pr.get("statusCheckRollup"))}
+    if runs:
+        same = [x for x in runs if x.get("headSha") == runs[0].get("headSha")]
+        failed = [x.get("workflowName") or "workflow" for x in same if (x.get("conclusion") or "").upper() in FAILED]
+        pending = sum((x.get("status") or "").lower() != "completed" for x in same)
+        res["main"] = {"branch": dflt, "state": ci_state(failed, pending, len(same)), "failed": failed,
+                       "url": same[0].get("url"), "sha": (same[0].get("headSha") or "")[:7]}
+    out(res)
+
 def main():
     a = sys.argv[1:]
     cmd = a[0] if a else ""
@@ -960,8 +1193,12 @@ def main():
         features(a[1])
     elif cmd == "overview" and len(a) == 2:
         overview(a[1])
+    elif cmd == "activity" and len(a) == 2:
+        out(activity(a[1]))
     elif cmd == "sessions":
         sessions()
+    elif cmd == "prs" and len(a) == 2:
+        prs(a[1])
     elif cmd == "new-feature" and len(a) in (3, 4):
         new_feature(a[1], a[2], a[3] if len(a) == 4 else None)
     elif cmd == "delete-branch" and len(a) == 3:

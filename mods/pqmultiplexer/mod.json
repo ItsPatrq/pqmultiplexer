@@ -1,1 +1,5 @@
-{"place":"none","overlay":{"width":270,"height":540}}
+{"place":"none","overlay":{"width":270,"height":540},"link_handlers":[
+ {"kind":"file","pattern":"(?i)\\.(js|mjs|cjs|jsx|ts|tsx|mts|cts|py|pyi|rs|go|rb|java|kt|kts|swift|c|h|cc|cpp|hpp|m|mm|cs|php|sh|bash|zsh|fish|lua|json|jsonc|json5|yaml|yml|toml|ini|cfg|conf|env|md|mdx|txt|rst|html|htm|css|scss|sass|less|vue|svelte|astro|sql|graphql|gql|proto|xml|gradle|dart|ex|exs|erl|hs|zig|nix|tf|tfvars|lock|csv|ipynb)$"},
+ {"kind":"file","pattern":"(^|/)(Dockerfile|Makefile|Justfile|Gemfile|Rakefile|Procfile|Brewfile|\\.gitignore|\\.env\\.[a-z]+)$"},
+ {"kind":"url","pattern":"^https://github\\.com/[^/]+/[^/]+/pull/\\d+"}
+]}

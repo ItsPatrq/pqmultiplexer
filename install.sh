@@ -111,6 +111,9 @@ def add(ev, cmd, matcher=None):
 add("SessionStart", 'python3 "$HOME/.local/bin/pqmux-history" hook 2>/dev/null || true', "startup|resume|clear|compact")
 add("SessionEnd", 'python3 "$HOME/.local/bin/pqmux-history" handoff 2>/dev/null || true')
 add("PreCompact", 'python3 "$HOME/.local/bin/pqmux-history" handoff 2>/dev/null || true')
+# state hooks: which Claude process holds which conversation, and when it waits (the panel reacts at once)
+for ev in ("UserPromptSubmit", "Notification", "Stop"):
+    add(ev, 'python3 "$HOME/.local/bin/pqmux-history" state 2>/dev/null || true')
 json.dump(d, open(p, "w"), indent=2)
 print(f"added  hooks in {p} (backup beside it)")
 PY

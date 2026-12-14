@@ -33,6 +33,12 @@
     "cmd-shift-g": "pqmultiplexer.view-changes",
     "cmd-shift-e": "pqmultiplexer.view-files",
     "cmd-e": "pqmultiplexer.view-toggle",
-    "cmd-t": "pqmultiplexer.new"
+    "cmd-t": "pqmultiplexer.new",
+    "cmd-b": {
+      "command": "layout.toggle",
+      "args": {
+        "id": "nav"
+      }
+    }
   }
 }
