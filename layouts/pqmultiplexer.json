@@ -34,7 +34,7 @@
       "size": {
         "px": 420
       },
-      "min": 180,
+      "min": 56,
       "max": 420,
       "background": "#141417a6"
     },
@@ -70,7 +70,7 @@
       "size": {
         "px": 560
       },
-      "min": 220,
+      "min": 56,
       "max": 560,
       "background": "#19191db0"
     },
@@ -121,6 +121,16 @@
               "type": "block",
               "content": {
                 "agent": "focused"
+              }
+            },
+            {
+              "id": "waiting",
+              "type": "block",
+              "content": {
+                "mod": "pqmultiplexer",
+                "props": {
+                  "panel": "waiting"
+                }
               }
             },
             {
@@ -182,6 +192,22 @@
             }
           ],
           "active": "overview"
+        },
+        {
+          "id": "drawer",
+          "type": "block",
+          "content": {
+            "terminal": "t999"
+          },
+          "size": {
+            "px": 260
+          },
+          "min": 90,
+          "hidden": true,
+          "border": {
+            "width": 1,
+            "color": "border"
+          }
         }
       ],
       "background": "#1c1c1fc2"

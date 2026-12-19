@@ -2,7 +2,7 @@
 
 A three-column Herdr layout for one person running Claude Code across many git repos: projects on
 the left, the selected project's workstreams (git worktrees) in the middle, and the selected
-workstream's work on the right (Overview, Agent, Terminal, Review, Changes, Files). Everything
+workstream's work on the right (Overview, Work, Review, Changes, Files). Everything
 shows when each agent's prompt cache expires, which agents need you, and what was done before.
 
 ![PqMultiplexer](preview.png)
@@ -25,10 +25,11 @@ Left to right, no title bar (traffic lights at 12,16), dark glass theme `pqglass
    one line per live Claude session with its cache text. Below: **History**, every past Claude
    session of the project (title, workstream, prompts, cost, age, resume / log).
 3. **Work column** (`#1c1c1fc2`):
-   - a 72 px strip, two rows: segmented views *Overview · Agent n · Terminal n · Review ·
-     Changes · Files*, a 44 px cache bar with short text, a "VS Code ↗" button; second row: the
-     current view's agent or terminal tabs (title, cache, ×, +), or the workstream's name,
-     branch and task.
+   - a 72 px strip, two rows: segmented views *Overview · Work n · Review · Changes · Files*, a
+     44 px cache bar with short text, a "VS Code ↗" button; second row: in Work, the workstream's
+     agents, terminals and processes in one row (title, cache or exit state and ports, ×,
+     + agent, + terminal), else the workstream's name, branch and task.
+   - a drawer under the stack (hidden until ⌃`): one pinned terminal of the workstream.
    - a stack showing the chosen view. Overview: name, branch, path, task, ports, buttons
      (Start Claude, Open terminal, Review, Set up, VS Code), the newest handoff note, discovered
      scripts (▶ runs one in a terminal), the workstream's history, the README.

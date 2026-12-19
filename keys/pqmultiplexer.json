@@ -1,0 +1,58 @@
+{
+  "layout:pqmultiplexer": {
+    "cmd-1": "pqmultiplexer.ws1",
+    "ctrl-1": "pqmultiplexer.proj1",
+    "cmd-2": "pqmultiplexer.ws2",
+    "ctrl-2": "pqmultiplexer.proj2",
+    "cmd-3": "pqmultiplexer.ws3",
+    "ctrl-3": "pqmultiplexer.proj3",
+    "cmd-4": "pqmultiplexer.ws4",
+    "ctrl-4": "pqmultiplexer.proj4",
+    "cmd-5": "pqmultiplexer.ws5",
+    "ctrl-5": "pqmultiplexer.proj5",
+    "cmd-6": "pqmultiplexer.ws6",
+    "ctrl-6": "pqmultiplexer.proj6",
+    "cmd-7": "pqmultiplexer.ws7",
+    "ctrl-7": "pqmultiplexer.proj7",
+    "cmd-8": "pqmultiplexer.ws8",
+    "ctrl-8": "pqmultiplexer.proj8",
+    "cmd-9": "pqmultiplexer.ws9",
+    "ctrl-9": "pqmultiplexer.proj9",
+    "cmd-]": "pqmultiplexer.ws-next",
+    "cmd-[": "pqmultiplexer.ws-prev",
+    "cmd-alt-]": "pqmultiplexer.proj-next",
+    "cmd-alt-[": "pqmultiplexer.proj-prev",
+    "cmd-shift-]": "pqmultiplexer.pane-next",
+    "cmd-shift-[": "pqmultiplexer.pane-prev",
+    "ctrl-tab": "pqmultiplexer.pane-next",
+    "ctrl-shift-tab": "pqmultiplexer.pane-prev",
+    "cmd-shift-o": "pqmultiplexer.view-overview",
+    "cmd-shift-a": "pqmultiplexer.view-agent",
+    "cmd-shift-t": "pqmultiplexer.view-terminal",
+    "cmd-shift-r": "pqmultiplexer.view-review",
+    "cmd-shift-g": "pqmultiplexer.view-changes",
+    "cmd-shift-e": "pqmultiplexer.view-files",
+    "cmd-e": "pqmultiplexer.view-toggle",
+    "ctrl-`": "pqmultiplexer.drawer",
+    "cmd-t": "pqmultiplexer.new",
+    "cmd-w": "pqmultiplexer.close",
+    "cmd-p": "mod.open:pq-picker",
+    "cmd-b": {
+      "command": "layout.toggle",
+      "args": {
+        "id": "nav"
+      }
+    }
+  },
+  "mod:pq-picker": {
+    "cmd-1": "pq-picker.go1",
+    "cmd-2": "pq-picker.go2",
+    "cmd-3": "pq-picker.go3",
+    "cmd-4": "pq-picker.go4",
+    "cmd-5": "pq-picker.go5",
+    "cmd-6": "pq-picker.go6",
+    "cmd-7": "pq-picker.go7",
+    "cmd-8": "pq-picker.go8",
+    "cmd-9": "pq-picker.go9"
+  }
+}

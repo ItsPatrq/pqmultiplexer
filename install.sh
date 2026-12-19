@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install PqMultiplexer into Herdr.app (macOS).
-#   ./install.sh            layout, mod, theme, pqmux-history, cmd-j key
+#   ./install.sh            layout, mod, theme, pqmux-history, keys
 #   ./install.sh --claude   also the Claude Code skills and hooks (session history, handoffs)
 #   ./install.sh --link     symlink the mod instead of copying (for hacking on it)
 # Never overwrites an existing file of yours: rerun with --force to replace this project's files.
@@ -58,19 +58,66 @@ PY
   echo "added  $dst"
 done
 
-# cmd-j: jump to the agent that needs you
-python3 - "$H/keys.json" <<'PY'
+# Go to… (cmd-p) with cmd-1..9 jumping to the Nth tab it lists: a clone of Herdr's picker
+# (shipped mods can't be edited: Herdr restores them), patched to take "pq-picker.goN".
+dst="$H/mods/pq-picker"
+if [[ -e $dst ]] && ((!force)); then echo "skip   $dst (exists)"; else
+  rm -rf "$dst"
+  herdr-app do mod.clone --name picker --as pq-picker >/dev/null
+  for _ in 1 2 3 4 5; do [[ -f $dst/main.js ]] && break; sleep 1; done
+  python3 - "$dst/main.js" <<'PY' && echo "added  $dst" || echo "warn   pq-picker: Herdr's picker changed; cmd-1..9 do nothing in it" >&2
+import re, sys
+p = sys.argv[1]; s = open(p).read()
+s, n1 = re.subn(r'(import \{[^}]*\bsetShared)( \} from "herdr";)', r'\1, nextCommand\2', s, count=1)
+init = "    this.handle = cx.focus_handle();\n"
+who = '.child(div().text_size(11).text_color(t.dim).child(who + (r.team ? `  +${r.team}` : "")));'
+if n1 != 1 or s.count(init) != 1 or s.count(who) != 1:
+    sys.exit(1)
+s = s.replace(init, init + """    // PqMultiplexer: cmd-1..9 (keys.json "mod:pq-picker") go to the Nth tab listed
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const m = /^go([1-9])$/.exec(await nextCommand());
+        const r = m && this.rows().filter((x) => x.kind === "ctx")[+m[1] - 1];
+        if (r) this.go(r, cx);
+      }
+    });
+""", 1)
+s = s.replace(who, who[:-1] + """
+        .child(div().w(18).text_size(10.5).text_color(t.dim).opacity(0.7).child(n >= 0 && n < 9 ? `⌘${n + 1}` : ""));""", 1)
+s = s.replace("      const who = r.mine.map", '      const n = rows.filter((x) => x.kind === "ctx").indexOf(r);\n      const who = r.mine.map', 1)
+open(p, "w").write(s)
+PY
+fi
+
+# keys: cmd-j (jump to the agent that needs you), cmd-f on an agent (Claude's transcript search,
+# cmd-g / cmd-alt-g its next / previous match; cmd-shift-g stays the Changes view;
+# plain terminals still get Herdr's Find; it has to be in "terminal": that section wins over the
+# layout's keys) and the layout keys (only while the PqMultiplexer layout shows). Yours stay.
+python3 - "$H/keys.json" "$here/keys/pqmultiplexer.json" <<'PY'
 import json, sys
-p = sys.argv[1]
+p, src = sys.argv[1], sys.argv[2]
 try:
     d = json.load(open(p))
 except (OSError, ValueError):
     d = {}
-g = d.setdefault("global", {})
-if "cmd-j" in g and g["cmd-j"] != "pqmultiplexer.next":
-    print(f"skip   cmd-j (yours: {g['cmd-j']}); bind another key to pqmultiplexer.next")
-else:
-    g["cmd-j"] = "pqmultiplexer.next"; json.dump(d, open(p, "w"), indent=2); print("added  cmd-j -> pqmultiplexer.next")
+# (section, key, command, Herdr's default it may replace)
+for sec, key, cmd, default in (("global", "cmd-j", "pqmultiplexer.next", None),
+                               ("terminal", "cmd-f", "pqmultiplexer.find", "terminal.search"),
+                               ("terminal", "cmd-g", "pqmultiplexer.find-next", None),
+                               ("terminal", "cmd-alt-g", "pqmultiplexer.find-prev", None)):
+    s = d.setdefault(sec, {})
+    if s.get(key, default) not in (default, cmd):
+        print(f"skip   {key} (yours: {s[key]}); bind another key to {cmd}")
+    else:
+        s[key] = cmd; print(f"added  {key} -> {cmd}")
+added, kept = [], []
+for name, want in json.load(open(src)).items():   # layout:pqmultiplexer, mod:pq-picker
+    sec = d.setdefault(name, {})
+    for k in want:
+        if k not in sec: sec[k] = want[k]; added.append(k)
+        elif sec[k] != want[k]: kept.append(f"{name} {k}")
+json.dump(d, open(p, "w"), indent=2)
+print(f"added  {len(added)} layout / picker keys" + (f"; kept yours for {', '.join(kept)}" if kept else ""))
 PY
 
 if ((claude)); then
@@ -94,6 +141,9 @@ def add(ev, cmd, matcher=None):
 add("SessionStart", 'python3 "$HOME/.local/bin/pqmux-history" hook 2>/dev/null || true', "startup|resume|clear|compact")
 add("SessionEnd", 'python3 "$HOME/.local/bin/pqmux-history" handoff 2>/dev/null || true')
 add("PreCompact", 'python3 "$HOME/.local/bin/pqmux-history" handoff 2>/dev/null || true')
+# state hooks: which Claude process holds which conversation, and when it waits (the panel reacts at once)
+for ev in ("UserPromptSubmit", "Notification", "Stop"):
+    add(ev, 'python3 "$HOME/.local/bin/pqmux-history" state 2>/dev/null || true')
 json.dump(d, open(p, "w"), indent=2)
 print(f"added  hooks in {p} (backup beside it)")
 PY

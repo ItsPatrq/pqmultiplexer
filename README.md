@@ -1,12 +1,16 @@
 # PqMultiplexer
 
 A layout and panel mod for the [Herdr](https://herdr.dev) desktop app (macOS), built around
-Claude Code: **Projects | Workstreams | Overview / Agent / Terminal / Review / Changes / Files**,
+Claude Code: **Projects | Workstreams | Overview / Work / Review / Changes / Files**,
 with prompt-cache expiry everywhere, a "needs you" queue, review-and-comment, per-project session
 history and handoff notes for the next agent. See [RECIPE.md](RECIPE.md) for what it looks like
 and does.
 
-![PqMultiplexer](preview.png)
+![PqMultiplexer: Work view with an agent, its test and dev-server processes, and the dev server in the drawer below](preview.png)
+
+| Overview | Review |
+| --- | --- |
+| ![Overview: task, ports, setup, scripts, history and README of a workstream](docs/screenshots/overview.png) | ![Review: the workstream's diff against main, with comment, merge and PR actions](docs/screenshots/review.png) |
 
 - Project = a git repo under `~/Dev` (configurable).
 - Workstream = a git worktree at `<repo>.worktrees/<name>` on branch `feat/<name>` (the main
@@ -27,7 +31,7 @@ herdr-app do layout.switch --name pqmultiplexer
 
 `install.sh` copies `layouts/`, `mods/pqmultiplexer`, `themes/pqglass.json` into
 `~/.config/herdr-app`, builds `pq-files` / `pq-changes` from Herdr's own Files and Changes (so
-they follow the selected workstream), installs `bin/pqmux-history` to `~/.local/bin`, binds ⌘J,
+they follow the selected workstream) and `pq-picker` from its Go to… (⌘1-⌘9 pick a tab), installs `bin/pqmux-history` to `~/.local/bin`, binds ⌘J,
 and with `--claude` adds the `project-history` and `handoff` skills plus SessionStart /
 SessionEnd / PreCompact hooks to `~/.claude/settings.json` (backup kept). It never overwrites
 your files unless you pass `--force`. `--link` symlinks the mod for development.
@@ -89,10 +93,36 @@ sessions and how to search them to the session's context; elsewhere it prints no
   included). Click a line to comment; "Send N comments to agent" types them all as one message into
   the workstream's agent (`hc send`). Also: ask a fresh agent to review (read-only prompt), merge
   into the base in a terminal, push and open a PR.
+- **Work** view: the workstream's agents and terminals in one strip (agents first, then
+  terminals, then processes); click one to show it. A terminal can sit in the **drawer** under
+  the view (⌃`), so a dev server or test run stays visible beside the agent; with nothing to pin,
+  ⌃` opens a fresh shell there for a quick command. **Processes** (scripts run from Overview, the
+  setup install, merge, push + PR) keep their tab when they end: ▶ running with the ports they
+  listen on, ✓ done or ✗ with the exit code; more than two fold into one chip.
 - **Needs you** (top of Projects): agents waiting for permission, asking a question (their last
   message ends with "?" or uses AskUserQuestion), finished, or idle with the cache about to expire.
   cmd-j jumps to the first. The Dock badge counts the first two kinds. An idle agent with 20k+
   tokens of context gets a toast 5 min (1 h cache) or 1 min (5 min cache) before expiry.
+- **Keys** (only while this layout shows; `keys/pqmultiplexer.json`, merged by install.sh):
+
+  | Keys | Does |
+  |---|---|
+  | ⌘1-⌘9 | workstream N of the shown project (numbers shown on the rows) |
+  | ⌃1-⌃9 | project N in the Projects list |
+  | ⌘] / ⌘[ | next / previous workstream |
+  | ⌥⌘] / ⌥⌘[ | next / previous project |
+  | ⇧⌘] / ⇧⌘[, ⌃Tab / ⌃⇧Tab | next / previous agent or terminal tab in the shown view |
+  | ⌘E | between the view and the drawer (no drawer: between agent and terminal) |
+  | ⌃` | open / close the drawer: a terminal under the view |
+  | ⇧⌘O / A / T / R / G / E | Overview, Work on an agent, Work on a terminal, Review, Changes (git), Files |
+  | ⌘T | new agent or terminal, matching the shown view |
+  | ⌘W | close the shown agent or terminal tab (not the workstream; ⇧⌘W closes a pane as before) |
+  | ⌘P, then ⌘1-⌘9 | Go to…: type to filter tabs; ⌘N jumps to the Nth tab listed |
+  | ⌘J | jump to the agent that needs you |
+  | ⌘F | on an agent: Claude's transcript search (type, Enter; Esc to leave); on a plain terminal: Herdr's Find |
+  | ⌘G / ⌥⌘G | on an agent: next / previous search match (Enter first runs a query still being typed); on a plain terminal: back to Herdr's Find bar, where Enter / Shift+Enter move |
+
+  A number with nothing behind it does nothing.
 - **Ports**: each linked worktree gets 10 ports from 4100-8990 (stable per path):
   `PQMUX_PORT_BASE`, `PORT`, and `COMPOSE_PROJECT_NAME=<repo>-<worktree>` in its agents (set by
   sclaude) and terminals (set by the mod).
