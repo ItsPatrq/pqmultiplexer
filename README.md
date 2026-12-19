@@ -6,7 +6,11 @@ with prompt-cache expiry everywhere, a "needs you" queue, review-and-comment, pe
 history and handoff notes for the next agent. See [RECIPE.md](RECIPE.md) for what it looks like
 and does.
 
-![PqMultiplexer](preview.png)
+![PqMultiplexer: Agent view with plan usage, workstreams and the agent's context and cache timer](preview.png)
+
+| Overview | Review |
+| --- | --- |
+| ![Overview: task, ports, setup, scripts, history and README of a workstream](docs/screenshots/overview.png) | ![Review: the workstream's diff against main, with comment, merge and PR actions](docs/screenshots/review.png) |
 
 - Project = a git repo under `~/Dev` (configurable).
 - Workstream = a git worktree at `<repo>.worktrees/<name>` on branch `feat/<name>` (the main
