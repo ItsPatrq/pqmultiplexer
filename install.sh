@@ -58,6 +58,37 @@ PY
   echo "added  $dst"
 done
 
+# Go to… (cmd-p) with cmd-1..9 jumping to the Nth tab it lists: a clone of Herdr's picker
+# (shipped mods can't be edited: Herdr restores them), patched to take "pq-picker.goN".
+dst="$H/mods/pq-picker"
+if [[ -e $dst ]] && ((!force)); then echo "skip   $dst (exists)"; else
+  rm -rf "$dst"
+  herdr-app do mod.clone --name picker --as pq-picker >/dev/null
+  for _ in 1 2 3 4 5; do [[ -f $dst/main.js ]] && break; sleep 1; done
+  python3 - "$dst/main.js" <<'PY' && echo "added  $dst" || echo "warn   pq-picker: Herdr's picker changed; cmd-1..9 do nothing in it" >&2
+import re, sys
+p = sys.argv[1]; s = open(p).read()
+s, n1 = re.subn(r'(import \{[^}]*\bsetShared)( \} from "herdr";)', r'\1, nextCommand\2', s, count=1)
+init = "    this.handle = cx.focus_handle();\n"
+who = '.child(div().text_size(11).text_color(t.dim).child(who + (r.team ? `  +${r.team}` : "")));'
+if n1 != 1 or s.count(init) != 1 or s.count(who) != 1:
+    sys.exit(1)
+s = s.replace(init, init + """    // PqMultiplexer: cmd-1..9 (keys.json "mod:pq-picker") go to the Nth tab listed
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const m = /^go([1-9])$/.exec(await nextCommand());
+        const r = m && this.rows().filter((x) => x.kind === "ctx")[+m[1] - 1];
+        if (r) this.go(r, cx);
+      }
+    });
+""", 1)
+s = s.replace(who, who[:-1] + """
+        .child(div().w(18).text_size(10.5).text_color(t.dim).opacity(0.7).child(n >= 0 && n < 9 ? `⌘${n + 1}` : ""));""", 1)
+s = s.replace("      const who = r.mine.map", '      const n = rows.filter((x) => x.kind === "ctx").indexOf(r);\n      const who = r.mine.map', 1)
+open(p, "w").write(s)
+PY
+fi
+
 # keys: cmd-j (jump to the agent that needs you), cmd-f on an agent (Claude's transcript search,
 # cmd-g / cmd-alt-g its next / previous match; cmd-shift-g stays the Changes view;
 # plain terminals still get Herdr's Find; it has to be in "terminal": that section wins over the
@@ -79,13 +110,14 @@ for sec, key, cmd, default in (("global", "cmd-j", "pqmultiplexer.next", None),
         print(f"skip   {key} (yours: {s[key]}); bind another key to {cmd}")
     else:
         s[key] = cmd; print(f"added  {key} -> {cmd}")
-want = json.load(open(src))["layout:pqmultiplexer"]
-sec = d.setdefault("layout:pqmultiplexer", {})
-added = [k for k in want if k not in sec]
-for k in added: sec[k] = want[k]
-kept = [k for k in want if sec[k] != want[k]]
+added, kept = [], []
+for name, want in json.load(open(src)).items():   # layout:pqmultiplexer, mod:pq-picker
+    sec = d.setdefault(name, {})
+    for k in want:
+        if k not in sec: sec[k] = want[k]; added.append(k)
+        elif sec[k] != want[k]: kept.append(f"{name} {k}")
 json.dump(d, open(p, "w"), indent=2)
-print(f"added  {len(added)} layout keys" + (f"; kept yours for {', '.join(kept)}" if kept else ""))
+print(f"added  {len(added)} layout / picker keys" + (f"; kept yours for {', '.join(kept)}" if kept else ""))
 PY
 
 if ((claude)); then

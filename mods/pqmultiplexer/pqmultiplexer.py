@@ -12,6 +12,7 @@
   pqmultiplexer.py review <path> <base>          files changed since the fork from <base> (+ uncommitted)
   pqmultiplexer.py review-diff <path> <base> <file>  that file's diff
   pqmultiplexer.py prs <root>               pull requests by branch + default-branch CI (gh)
+  pqmultiplexer.py ports <pid>...           TCP ports listened on by each process or its descendants
 
 Workstream notes (task, start commit) live in <repo>/.git/pqmux/workstreams.json.
 Ports: a linked worktree gets a block of 10 ports (same formula as ~/.local/bin/sclaude).
@@ -1211,6 +1212,35 @@ def prs(root):
                        "url": same[0].get("url"), "sha": (same[0].get("headSha") or "")[:7]}
     out(res)
 
+def ports(pids):
+    """{pid: [port]}: the TCP ports each process tree listens on (a terminal's shell -> npm -> node)"""
+    r = run(["ps", "-axo", "pid=,ppid="])
+    kids = {}
+    for line in (r.stdout if r and r.returncode == 0 else "").splitlines():
+        f = line.split()
+        if len(f) == 2:
+            kids.setdefault(f[1], []).append(f[0])
+    owner = {}   # every pid in a tree -> the tree's root
+    for root in pids:
+        todo = [root]
+        while todo:
+            p = todo.pop()
+            if p not in owner:
+                owner[p] = root
+                todo += kids.get(p, [])
+    res = {p: [] for p in pids}
+    r = run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"])
+    pid = None
+    for line in (r.stdout if r else "").splitlines():
+        if line.startswith("p"):
+            pid = line[1:]
+        elif line.startswith("n") and pid in owner:
+            port = line.rsplit(":", 1)[-1]
+            if port.isdigit() and int(port) not in res[owner[pid]]:
+                res[owner[pid]].append(int(port))
+    out({p: sorted(v) for p, v in res.items()})
+
+
 def main():
     a = sys.argv[1:]
     cmd = a[0] if a else ""
@@ -1228,6 +1258,8 @@ def main():
         out(activity(a[1]))
     elif cmd == "sessions":
         sessions()
+    elif cmd == "ports" and len(a) >= 2:
+        ports(a[1:])
     elif cmd == "prs" and len(a) == 2:
         prs(a[1])
     elif cmd == "new-feature" and len(a) in (3, 4):

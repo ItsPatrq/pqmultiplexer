@@ -192,6 +192,22 @@
             }
           ],
           "active": "overview"
+        },
+        {
+          "id": "drawer",
+          "type": "block",
+          "content": {
+            "terminal": "t999"
+          },
+          "size": {
+            "px": 260
+          },
+          "min": 90,
+          "hidden": true,
+          "border": {
+            "width": 1,
+            "color": "border"
+          }
         }
       ],
       "background": "#1c1c1fc2"

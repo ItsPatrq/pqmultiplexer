@@ -33,12 +33,26 @@
     "cmd-shift-g": "pqmultiplexer.view-changes",
     "cmd-shift-e": "pqmultiplexer.view-files",
     "cmd-e": "pqmultiplexer.view-toggle",
+    "ctrl-`": "pqmultiplexer.drawer",
     "cmd-t": "pqmultiplexer.new",
+    "cmd-w": "pqmultiplexer.close",
+    "cmd-p": "mod.open:pq-picker",
     "cmd-b": {
       "command": "layout.toggle",
       "args": {
         "id": "nav"
       }
     }
+  },
+  "mod:pq-picker": {
+    "cmd-1": "pq-picker.go1",
+    "cmd-2": "pq-picker.go2",
+    "cmd-3": "pq-picker.go3",
+    "cmd-4": "pq-picker.go4",
+    "cmd-5": "pq-picker.go5",
+    "cmd-6": "pq-picker.go6",
+    "cmd-7": "pq-picker.go7",
+    "cmd-8": "pq-picker.go8",
+    "cmd-9": "pq-picker.go9"
   }
 }
