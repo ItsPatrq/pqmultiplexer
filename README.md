@@ -106,6 +106,8 @@ sessions and how to search them to the session's context; elsewhere it prints no
   | ⇧⌘O / A / T / R / G / E | Overview, Agent, Terminal, Review, Changes (git), Files |
   | ⌘T | new agent or terminal, matching the shown view |
   | ⌘J | jump to the agent that needs you |
+  | ⌘F | on an agent: Claude's transcript search (type, Enter; Esc to leave); on a plain terminal: Herdr's Find |
+  | ⌘G / ⌥⌘G | on an agent: next / previous search match (Enter first runs a query still being typed); on a plain terminal: back to Herdr's Find bar, where Enter / Shift+Enter move |
 
   A number with nothing behind it does nothing.
 - **Ports**: each linked worktree gets 10 ports from 4100-8990 (stable per path):

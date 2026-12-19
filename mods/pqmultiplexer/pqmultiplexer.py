@@ -24,12 +24,14 @@ Cache timer: every API call re-arms the prompt cache for its TTL (5 min or 1 h; 
 usage.cache_creation in the session transcript). Expiry = last API response + TTL.
 """
 import glob
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -50,7 +52,7 @@ def out(obj):
 
 def write_atomic(path, text):
     path = Path(path)
-    tmp = path.with_name(f".{path.name}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")   # its own: two writers at once don't collide
     tmp.write_text(text)
     tmp.replace(path)
 
@@ -66,6 +68,20 @@ def run(args, cwd=None, timeout=10):
 def git(path, *args):
     r = run(["git", "-C", path, *args])
     return r.stdout if r and r.returncode == 0 else None
+
+
+def git_error(r, fallback):
+    """{"error": the last stderr line of a failed command (r may be None)}"""
+    return {"error": ((r.stderr if r else "").strip().splitlines() or [fallback])[-1]}
+
+
+def ts(s):
+    """an ISO timestamp ("...Z") as epoch seconds, None when missing or bad (same as pqmux-history's ts;
+    a copy, so hot paths don't load that module)"""
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
 
 
 def enc(path):
@@ -165,7 +181,8 @@ def project_icon(root):
     src = find_icon(root)
     rel = None
     if src:
-        name = re.sub(r"[^A-Za-z0-9]", "-", Path(root).name)
+        # the folder name plus a hash of the full root: two projects named "app" don't share one icon
+        name = re.sub(r"[^A-Za-z0-9]", "-", Path(root).name) + "-" + hashlib.sha1(root.encode()).hexdigest()[:8]
         ext = src.rsplit(".", 1)[-1].lower()
         if ext == "ico":
             dst = ICONS / f"{name}.png"
@@ -179,7 +196,7 @@ def project_icon(root):
             except OSError:
                 rel = None
     index[root] = {"icon": rel, "source": src, "at": time.time()}
-    index_path.write_text(json.dumps(index, indent=1))
+    write_atomic(index_path, json.dumps(index, indent=1))
     return rel
 
 
@@ -203,16 +220,37 @@ def save_ws_meta(root, meta):
         return
     d = Path(c) / "pqmux"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "workstreams.json").write_text(json.dumps(meta, indent=1))
+    write_atomic(d / "workstreams.json", json.dumps(meta, indent=1))
+
+
+def _crc_table():
+    t = []
+    for i in range(256):
+        c = i << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7 if c & 0x80000000 else c << 1) & 0xFFFFFFFF
+        t.append(c)
+    return t
+
+
+_CRC = _crc_table()
+
+
+def cksum(data):
+    """POSIX cksum's CRC of bytes (what `cksum` prints first), without starting it"""
+    c = 0
+    for b in data:
+        c = ((c << 8) & 0xFFFFFFFF) ^ _CRC[(c >> 24) ^ b]
+    n = len(data)
+    while n:
+        c = ((c << 8) & 0xFFFFFFFF) ^ _CRC[(c >> 24) ^ (n & 0xFF)]
+        n >>= 8
+    return ~c & 0xFFFFFFFF
 
 
 def port_base(path):
     """Same as sclaude: 4100 + (cksum(path) % 490) * 10."""
-    r = subprocess.run(["cksum"], input=path, capture_output=True, text=True)
-    try:
-        return 4100 + int(r.stdout.split()[0]) % 490 * 10
-    except (ValueError, IndexError):
-        return None
+    return 4100 + cksum(path.encode()) % 490 * 10
 
 
 def install_cmd(path):
@@ -289,24 +327,28 @@ def features(root):
     fs = list_features(root)
     meta = ws_meta(root)
     base = fs[0]["branch"] if fs and fs[0]["branch"] not in (None, "(detached)") else None
-    for f in fs:
-        f.update(git_state(f["path"]))
-        if f["main"]:
-            continue
-        m = meta.get(f["branch"] or "", {})
-        f["task"] = m.get("task")
-        f["created"] = m.get("created")
-        f["base"] = m.get("base") or base
-        f["ports"] = port_base(f["path"])
-        if f["base"] and f["branch"] and f["branch"] != "(detached)":
-            n = git(root, "rev-list", "--count", f"{f['base']}..{f['branch']}")
-            f["ahead_base"] = int(n.strip()) if n else None
-            tip = (git(root, "rev-parse", f["branch"]) or "").strip()
-            # merged: nothing left to merge, and the branch moved since it was created (else it's just new)
-            f["merged"] = f["ahead_base"] == 0 and bool(m.get("start")) and tip != m.get("start")
-            f["stage"] = "merged" if f["merged"] else "review" if f["ahead_base"] and not f.get("dirty") else \
-                "new" if not f["ahead_base"] and not f.get("dirty") else "active"
+    with ThreadPoolExecutor(min(8, len(fs) or 1)) as pool:   # each worktree's git calls run side by side
+        list(pool.map(lambda f: feature_state(root, f, meta, base), fs))
     out(fs)
+
+
+def feature_state(root, f, meta, base):
+    f.update(git_state(f["path"]))
+    if f["main"]:
+        return
+    m = meta.get(f["branch"] or "", {})
+    f["task"] = m.get("task")
+    f["created"] = m.get("created")
+    f["base"] = m.get("base") or base
+    f["ports"] = port_base(f["path"])
+    if f["base"] and f["branch"] and f["branch"] != "(detached)":
+        n = git(root, "rev-list", "--count", f"{f['base']}..{f['branch']}")
+        f["ahead_base"] = int(n.strip()) if n else None
+        tip = (git(root, "rev-parse", f["branch"]) or "").strip()
+        # merged: nothing left to merge, and the branch moved since it was created (else it's just new)
+        f["merged"] = f["ahead_base"] == 0 and bool(m.get("start")) and tip != m.get("start")
+        f["stage"] = "merged" if f["merged"] else "review" if f["ahead_base"] and not f.get("dirty") else \
+            "new" if not f["ahead_base"] and not f.get("dirty") else "active"
 
 
 def new_feature(root, name, task=None):
@@ -323,7 +365,7 @@ def new_feature(root, name, task=None):
     args = ["worktree", "add", path, branch] if exists else ["worktree", "add", "-b", branch, path]
     r = run(["git", "-C", root, *args], timeout=60)
     if not r or r.returncode != 0:
-        return out({"error": ((r.stderr if r else "").strip().splitlines() or ["git worktree add failed"])[-1]})
+        return out(git_error(r, "git worktree add failed"))
     meta = ws_meta(root)
     base = (git(root, "branch", "--show-current") or "").strip() or None
     meta[branch] = {**meta.get(branch, {}), "task": (task or "").strip() or meta.get(branch, {}).get("task"),
@@ -336,7 +378,7 @@ def new_feature(root, name, task=None):
 def delete_branch(root, branch):
     r = run(["git", "-C", root, "branch", "-d", branch], timeout=30)
     if not r or r.returncode != 0:
-        return out({"error": ((r.stderr if r else "").strip().splitlines() or ["git branch -d failed"])[-1]})
+        return out(git_error(r, "git branch -d failed"))
     meta = ws_meta(root)
     meta.pop(branch, None)
     save_ws_meta(root, meta)
@@ -385,7 +427,7 @@ def review_diff(path, base, file):
 def remove_feature(root, path):
     r = run(["git", "-C", root, "worktree", "remove", path], timeout=60)
     if not r or r.returncode != 0:
-        return out({"error": ((r.stderr if r else "").strip().splitlines() or ["git worktree remove failed"])[-1]})
+        return out(git_error(r, "git worktree remove failed"))
     out({"ok": True})
 
 
@@ -642,19 +684,12 @@ def web_url(path):
 
 def newest_handoff(path):
     """This workstream's newest handoff note (agent-written wins unless an automatic one is 10+ min newer)."""
-    r = run([sys.executable, os.path.join(HOME, ".local/bin/pqmux-history"), "--root", path, "--json", "handoffs"], timeout=60)
-    try:
-        hs = json.loads(r.stdout) if r and r.returncode == 0 else []
-    except ValueError:
+    H = history_module()   # pqmux-history owns the handoff rules
+    common = H.repo_of(path)[1] if H else None
+    fs = list_features(path) if common else []   # the real main worktree, also with a bare repo
+    h = H.best_handoff(common, H.ws_of(path, fs[0]["path"])) if fs else None
+    if not h:
         return None
-    top = (git(path, "rev-parse", "--show-toplevel") or path).strip()
-    main = list_features(path)[0]["path"] if hs else None
-    ws = "main" if top == main else Path(top).name
-    hs = [h for h in hs if h["workstream"] == ws]
-    if not hs:
-        return None
-    manual = next((h for h in hs if not h["auto"]), None)
-    h = manual if manual and manual["mtime"] >= hs[0]["mtime"] - 600 else hs[0]
     try:
         h["text"] = Path(h["path"]).read_text(errors="replace")[:20000]
     except OSError:
@@ -712,10 +747,7 @@ def read_transcript(path):
             if not u or m.get("model") == "<synthetic>":
                 continue
             if info["last_api"] is None:
-                try:
-                    info["last_api"] = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
-                except (KeyError, ValueError):
-                    pass
+                info["last_api"] = ts(d.get("timestamp"))
                 i, rd, cr = u.get("input_tokens", 0), u.get("cache_read_input_tokens", 0), u.get("cache_creation_input_tokens", 0)
                 tot = i + rd + cr
                 info["hit"] = rd / tot if tot else None
@@ -774,11 +806,7 @@ def activity(sid):
             if t == "user" and not d.get("isSidechain") and not any(b.get("type") == "tool_result" for b in blocks):
                 text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
                 if text and not text.startswith("<"):   # skip command / hook wrappers
-                    try:
-                        at = datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
-                    except (KeyError, ValueError):
-                        at = None
-                    prompt = {"text": text[:1500], "at": at}
+                    prompt = {"text": text[:1500], "at": ts(d.get("timestamp"))}
             elif t == "assistant" and not d.get("isSidechain"):
                 turn.append(blocks)
         if prompt is not None and todos is not None:
@@ -867,11 +895,11 @@ def first_stamp(path):
         with open(path, encoding="utf-8", errors="replace") as fh:
             for _, raw in zip(range(40), fh):
                 try:
-                    ts = json.loads(raw).get("timestamp")
+                    stamp = json.loads(raw).get("timestamp")
                 except ValueError:
                     continue
-                if ts:
-                    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+                if stamp:
+                    return ts(stamp)
     except OSError:
         pass
     return None
@@ -960,12 +988,16 @@ def sessions():
     tx = {Path(f).stem: f for f in sorted(glob.glob(str(CLAUDE / "projects" / "*" / "*.jsonl")), key=os.path.getmtime)}
     cache = TxCache()
     result = {}
-    for t in terms:
+
+    def get(t):
         g = run([HC, "get", t["address"], "--json"])
         try:
-            info = json.loads(g.stdout) if g and g.returncode == 0 else {}
+            return json.loads(g.stdout) if g and g.returncode == 0 else {}
         except ValueError:
-            info = {}
+            return {}
+    with ThreadPoolExecutor(min(8, len(terms) or 1)) as pool:   # one round-trip, not one per terminal
+        infos = list(pool.map(get, terms))
+    for t, info in zip(terms, infos):
         fg = (info.get("foreground") or {}).get("pid") or info.get("pid")
         # the Claude process: the foreground pid or one of its descendants (sclaude wraps it)
         stack, cpid = [fg] if fg else [], None
@@ -1150,7 +1182,6 @@ def prs(root):
     """pull requests of the repo by branch, the default branch's newest CI run, and the worktree
     each branch is checked out in. {"error": ...} without gh or a GitHub remote. Not cached here:
     the panel asks at most every 90 s."""
-    from concurrent.futures import ThreadPoolExecutor
     gh = tool("gh")
     remote = (git(root, "remote", "get-url", "origin") or "").strip()
     if not gh or "github.com" not in remote:

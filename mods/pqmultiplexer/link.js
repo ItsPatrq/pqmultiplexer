@@ -15,10 +15,12 @@ export async function handleLink(click) {
       return "pass";
     }
   }
-  const m = l.kind === "url" && /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/(\d+)/.exec(l.url);
+  const PR = /^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+/;
+  const m = l.kind === "url" && PR.exec(l.url);
   if (!m) return "pass";
   for (const [root, p] of Object.entries(shared("pqmux.prs") || {})) {
-    const branch = Object.keys(p.branches || {}).find((b) => l.url.startsWith(p.branches[b].url || "\0"));
+    // the whole PR URL (repo and number), not a prefix: ".../pull/12" is a prefix of ".../pull/123"
+    const branch = Object.keys(p.branches || {}).find((b) => PR.exec(p.branches[b].url || "")?.[0] === m[0]);
     if (!branch || !(p.worktrees || {})[branch] || p.worktrees[branch].main) continue;
     setShared("pqmux.open", { root, branch, at: Date.now() });
     run("pqmultiplexer.open-review");

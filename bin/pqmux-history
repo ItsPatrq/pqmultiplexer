@@ -71,7 +71,7 @@ def registries():
 
 def write_atomic(path, text):
     path = Path(path)
-    tmp = path.with_name(f".{path.name}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")   # its own: two writers at once don't collide
     tmp.write_text(text)
     tmp.replace(path)
 
@@ -189,12 +189,34 @@ def git(*args, cwd):
 
 
 def project_of(folder):
-    """(main checkout, common git dir) for the repo holding folder."""
-    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=folder)
+    """(main checkout, common git dir) for the repo holding folder; exits outside a repo."""
+    main_dir, common = repo_of(folder)
     if not common:
         sys.exit(f"pqmux-history: {folder} is not inside a git repo")
-    main = str(Path(common).parent) if common.endswith("/.git") else git("rev-parse", "--show-toplevel", cwd=folder)
-    return main, common
+    return main_dir, common
+
+
+def title_of(s, n=80):
+    """a session's title, else the first line of its first prompt"""
+    return s.get("title") or ((s.get("first_prompt") or "").splitlines() or [""])[0][:n] or "(untitled)"
+
+
+def hay(s):
+    """lower-case text a search matches against: the fields, branches and the readable log"""
+    try:
+        body = Path(s["log"]).read_text().lower()
+    except (OSError, KeyError):
+        body = ""
+    return " ".join(str(s.get(k) or "") for k in ("title", "first_prompt", "summary", "workstream", "notes")).lower() \
+        + " " + " ".join(s.get("branches") or []).lower() + " " + body
+
+
+def matches(s, words):
+    """every word in the session's search text (read once)"""
+    if not words:
+        return True
+    h = hay(s)
+    return all(w in h for w in words)
 
 
 def ts(s):
@@ -368,6 +390,7 @@ def when(t):
 
 # ------------------------------------------------------------------ handoffs
 def repo_of(folder):
+    """(main checkout, common git dir), or (None, None) outside a repo"""
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=folder)
     if not common:
         return None, None
@@ -446,11 +469,9 @@ def hook():
     except ValueError:
         payload = {}
     safe(record_state, payload)
-    folder = payload.get("cwd") or os.getcwd()
-    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=folder)
+    main_dir, common = repo_of(payload.get("cwd") or os.getcwd())
     if not common:
         return
-    main_dir = str(Path(common).parent) if common.endswith("/.git") else git("rev-parse", "--show-toplevel", cwd=folder)
     try:
         reg, _, path = refresh(main_dir, common)
     except Exception as e:  # never block a session start
@@ -463,9 +484,8 @@ def hook():
     if past:
         lines.append("Most recent:")
         for s in past[:12]:
-            title = s.get("title") or ((s.get("first_prompt") or "").splitlines() or [""])[0][:80] if (s.get("title") or s.get("first_prompt")) else "(untitled)"
             lines.append(f"- {s['id'][:8]} · {when(s.get('last_active'))} · {s.get('workstream') or '-'} · "
-                         f"{s.get('prompts', 0)} prompts{' · LIVE elsewhere' if s.get('live') else ''} · {title}")
+                         f"{s.get('prompts', 0)} prompts{' · LIVE elsewhere' if s.get('live') else ''} · {title_of(s)}")
         lines.append("Before non-trivial work here, and whenever the person refers to earlier work or decisions, search these "
                      "sessions first: `pqmux-history list <words>` then `pqmux-history show <id>` (see the project-history skill). "
                      "Prefer the newest session on a topic, check the current code, and name the session you relied on.")
@@ -615,13 +635,11 @@ def main():
             break
     cmd, rest = (a[0], a[1:]) if a else ("list", [])
     main_dir, common = project_of(root)
-    reg, changed, path = refresh(main_dir, common)
-    ss = reg["sessions"]
-    if cmd == "path":
-        print(path)
-    elif cmd == "handoff-path":
+    # handoff notes don't need the session registry: skip its refresh (it stats every transcript)
+    if cmd == "handoff-path":
         print(handoff_dir(common) / f"{ws_of(root, main_dir)}-{datetime.now().strftime('%Y%m%d-%H%M')}.md")
-    elif cmd == "handoffs":
+        return
+    if cmd == "handoffs":
         hs = handoff_list(common)
         if as_json:
             print(json.dumps(hs, indent=1)); return
@@ -629,26 +647,24 @@ def main():
             print(f"{when(h['mtime'])}  {h['workstream'][:20]:<20}  {'auto ' if h['auto'] else 'agent'}  {h['path']}")
         if not hs:
             print("no handoff notes yet")
+        return
+    reg, changed, path = refresh(main_dir, common)
+    ss = reg["sessions"]
+    if cmd == "path":
+        print(path)
     elif cmd == "refresh":
         print(f"{path}: {len(ss)} sessions ({changed} updated)")
     elif cmd == "list":
         words = [w.lower() for w in rest]
         if words:
-            def hay(s):
-                try:
-                    body = Path(s["log"]).read_text().lower()
-                except OSError:
-                    body = ""
-                return " ".join(str(s.get(k) or "") for k in ("title", "first_prompt", "summary", "workstream", "notes")).lower() \
-                    + " " + " ".join(s.get("branches") or []).lower() + " " + body
-            ss = [s for s in ss if all(w in hay(s) for w in words)]
+            ss = [s for s in ss if matches(s, words)]
         if as_json:
-            print(json.dumps([{k: v for k, v in s.items()} for s in ss], indent=1))
+            print(json.dumps(ss, indent=1))
             return
         if not ss:
             print("no sessions" + (" match" if words else "")); return
         for s in ss:
-            title = s.get("title") or ((s.get("first_prompt") or "").splitlines() or [""])[0][:70] or "(untitled)"
+            title = title_of(s, 70)
             print(f"{s['id'][:8]}  {when(s.get('last_active'))}  {(s.get('workstream') or '-')[:18]:<18}  "
                   f"{s.get('prompts', 0):>3} prompts  {'LIVE ' if s.get('live') else ''}{title}")
         print(f"\n{len(ss)} sessions · read one: pqmux-history show <id> · registry: {path}")
@@ -681,14 +697,9 @@ def search_all(a):
             continue
         proj = reg.parent.parent.parent.name
         for s in ss:
-            try:
-                body = Path(s["log"]).read_text().lower() if words else ""
-            except OSError:
-                body = ""
-            hay = " ".join(str(s.get(k) or "") for k in ("title", "first_prompt", "summary", "workstream")).lower() + " " + body
-            if all(w in hay for w in words):
+            if matches(s, words):
                 found += 1
-                title = s.get("title") or ((s.get("first_prompt") or "").splitlines() or ["(untitled)"])[0][:60]
+                title = title_of(s, 60)
                 print(f"{proj[:18]:<18}  {s['id'][:8]}  {when(s.get('last_active'))}  {title}")
     print(f"\n{found} sessions · read one: pqmux-history --root ~/Dev/<project> show <id>")
 

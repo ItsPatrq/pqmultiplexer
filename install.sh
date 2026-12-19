@@ -58,22 +58,10 @@ PY
   echo "added  $dst"
 done
 
-# cmd-j: jump to the agent that needs you
-python3 - "$H/keys.json" <<'PY'
-import json, sys
-p = sys.argv[1]
-try:
-    d = json.load(open(p))
-except (OSError, ValueError):
-    d = {}
-g = d.setdefault("global", {})
-if "cmd-j" in g and g["cmd-j"] != "pqmultiplexer.next":
-    print(f"skip   cmd-j (yours: {g['cmd-j']}); bind another key to pqmultiplexer.next")
-else:
-    g["cmd-j"] = "pqmultiplexer.next"; json.dump(d, open(p, "w"), indent=2); print("added  cmd-j -> pqmultiplexer.next")
-PY
-
-# layout keys (only while the PqMultiplexer layout shows): numbers follow the panels
+# keys: cmd-j (jump to the agent that needs you), cmd-f on an agent (Claude's transcript search,
+# cmd-g / cmd-alt-g its next / previous match; cmd-shift-g stays the Changes view;
+# plain terminals still get Herdr's Find; it has to be in "terminal": that section wins over the
+# layout's keys) and the layout keys (only while the PqMultiplexer layout shows). Yours stay.
 python3 - "$H/keys.json" "$here/keys/pqmultiplexer.json" <<'PY'
 import json, sys
 p, src = sys.argv[1], sys.argv[2]
@@ -81,6 +69,16 @@ try:
     d = json.load(open(p))
 except (OSError, ValueError):
     d = {}
+# (section, key, command, Herdr's default it may replace)
+for sec, key, cmd, default in (("global", "cmd-j", "pqmultiplexer.next", None),
+                               ("terminal", "cmd-f", "pqmultiplexer.find", "terminal.search"),
+                               ("terminal", "cmd-g", "pqmultiplexer.find-next", None),
+                               ("terminal", "cmd-alt-g", "pqmultiplexer.find-prev", None)):
+    s = d.setdefault(sec, {})
+    if s.get(key, default) not in (default, cmd):
+        print(f"skip   {key} (yours: {s[key]}); bind another key to {cmd}")
+    else:
+        s[key] = cmd; print(f"added  {key} -> {cmd}")
 want = json.load(open(src))["layout:pqmultiplexer"]
 sec = d.setdefault("layout:pqmultiplexer", {})
 added = [k for k in want if k not in sec]
