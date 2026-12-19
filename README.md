@@ -6,7 +6,7 @@ with prompt-cache expiry everywhere, a "needs you" queue, review-and-comment, pe
 history and handoff notes for the next agent. See [RECIPE.md](RECIPE.md) for what it looks like
 and does.
 
-![PqMultiplexer: Agent view with plan usage, workstreams and the agent's context and cache timer](preview.png)
+![PqMultiplexer: Work view with an agent, its test and dev-server processes, and the dev server in the drawer below](preview.png)
 
 | Overview | Review |
 | --- | --- |
