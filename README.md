@@ -95,10 +95,23 @@ sessions and how to search them to the session's context; elsewhere it prints no
   into the base in a terminal, push and open a PR.
 - **Work** view: Claude sessions on the left, terminals in a column on the right, each with its own
   tab lane (AGENTS over the session, TERMINALS at the top of the column; the lane with the keyboard
-  is lit and its tabs are numbered for ⌘1-⌘9). A terminal can also be pinned under the agent in the
-  **drawer** (⌃`, or "Pin under the agent" on its right-click menu), so a dev server or test run
-  stays in view; with nothing to pin, ⌃` opens a fresh shell there. ⌘\\ hides or shows the
-  terminals column. Terminals belong to the workstream, not to a Claude session; to show the
+  is lit and its tabs are numbered for ⌘1-⌘9). Each agent can pin one of its terminals under it
+  in the **drawer** ("Pin under its agent" on the tab's right-click menu), so a dev server or test
+  run stays in view. Every terminal has one home: the column or the drawer. It moves only through
+  "Pin under its agent" / "⇥ move to column"; ⌃` folds the drawer to its bar and back (the terminal
+  stays pinned), and with nothing pinned opens a new shell there. Tabs always show their × (also:
+  middle-click); bars can't be dragged, only the column widths and the drawer's top edge. ⌘\\ hides or shows the
+  terminals column; Review and Changes keep it hidden (for the diff's width) unless you open it there.
+  Terminal names are unique in a workstream ("shell", "shell 2"…, whoever owns them). An agent with
+  no terminals lists the workstream's detached ones, one click away. The AGENTS bar hides while
+  the workstream has no agent. A workstream with nothing running yet shows only itself: no other
+  workstream's agents, terminals or meters. Each terminal belongs to one agent (the one shown when you opened it) or is
+  **detached** (opened from the workstream: "+ terminal" on its row in the tree, "+ detached shell"
+  in the Overview, scripts and merge/push). The terminals column shows only the shown agent's
+  terminals, or the detached ones ("detached n" in its header switches); a terminal is listed in
+  one place only, and the drawer's is not also a column tab. A closed agent's terminals become
+  detached; the right-click menu gives a terminal to the shown agent or detaches it. An agent tab
+  is a pane where Claude runs now: once Claude quits there, the pane is a terminal. To show the
   agent what one printed, **Send to the agent** (⌥⌘↩, the tab menu or "↩ to agent" on the drawer)
   pastes its selection, or its last 60 lines, into the agent's prompt, unsent. Tabs never reorder
   by themselves: move one with ⌥⇧⌘← / → or its right-click menu. Everything running is also listed
@@ -113,15 +126,15 @@ sessions and how to search them to the session's context; elsewhere it prints no
 
   | Keys | Does |
   |---|---|
-  | ⌘1-⌘9 | tab N of the lane with the keyboard (an agent focused: agents; a terminal: terminals) |
-  | ⌥⌘1-⌥⌘9 | workstream N of the shown project (numbers shown on the rows) |
+  | ⌘1-⌘9 | tab N of the lane with the keyboard (an agent or the pinned terminal focused: agents; a terminal: terminals) |
+  | ⌥⌘1-⌥⌘9 | workstream N of the shown project (the number shows on the selected or hovered row; ⌃N likewise for projects) |
   | ⌃1-⌃9 | project N in the Projects list |
   | ⌘] / ⌘[ | next / previous workstream |
   | ⌥⌘] / ⌥⌘[ | next / previous project |
   | ⇧⌘] / ⇧⌘[, ⌃Tab / ⌃⇧Tab | next / previous tab in the lane |
   | ⌥⇧⌘→ / ⌥⇧⌘← | move the tab right / left in its lane (the order is yours; nothing else moves it) |
   | ⌘E | keyboard to the next of: agent, terminals column, drawer |
-  | ⌃` | open / close the drawer: a terminal pinned under the agent |
+  | ⌃` | fold / unfold the drawer (the agent's pinned terminal); nothing pinned: a new shell there |
   | ⌘\\ | show / hide the terminals column |
   | ⌥⌘↩ | send the focused terminal (else the pinned one, else the column's) to the agent: its selection, else its last 60 lines, pasted into the agent's prompt as a draft for your question |
   | ⇧⌘O / A / T / R / G / E | Overview, Work on an agent, Work on a terminal, Review, Changes (git), Files |

@@ -36,7 +36,8 @@
       },
       "min": 56,
       "max": 420,
-      "background": "#141417a6"
+      "background": "#141417a6",
+      "resizable": false
     },
     {
       "id": "features-col",
@@ -72,7 +73,8 @@
       },
       "min": 56,
       "max": 560,
-      "background": "#19191db0"
+      "background": "#19191db0",
+      "resizable": false
     },
     {
       "id": "work",
@@ -114,130 +116,143 @@
                   }
                 },
                 {
-                  "id": "view",
-                  "type": "stack",
+                  "id": "body",
+                  "type": "column",
                   "children": [
                     {
-                      "id": "overview",
-                      "type": "block",
-                      "content": {
-                        "mod": "pqmultiplexer",
-                        "props": {
-                          "panel": "overview"
+                      "id": "view",
+                      "type": "stack",
+                      "children": [
+                        {
+                          "id": "overview",
+                          "type": "block",
+                          "content": {
+                            "mod": "pqmultiplexer",
+                            "props": {
+                              "panel": "overview"
+                            }
+                          }
+                        },
+                        {
+                          "id": "review",
+                          "type": "block",
+                          "content": {
+                            "mod": "pqmultiplexer",
+                            "props": {
+                              "panel": "review"
+                            }
+                          }
+                        },
+                        {
+                          "id": "agent",
+                          "type": "block",
+                          "content": {
+                            "agent": "focused"
+                          }
+                        },
+                        {
+                          "id": "waiting",
+                          "type": "block",
+                          "content": {
+                            "mod": "pqmultiplexer",
+                            "props": {
+                              "panel": "waiting"
+                            }
+                          }
+                        },
+                        {
+                          "id": "noagent",
+                          "type": "block",
+                          "content": {
+                            "mod": "pqmultiplexer",
+                            "props": {
+                              "panel": "empty-agent"
+                            }
+                          }
+                        },
+                        {
+                          "id": "noterm",
+                          "type": "block",
+                          "content": {
+                            "mod": "pqmultiplexer",
+                            "props": {
+                              "panel": "empty-terminal"
+                            }
+                          }
+                        },
+                        {
+                          "id": "changes",
+                          "type": "block",
+                          "content": {
+                            "mod": "pq-changes",
+                            "props": {
+                              "bare": true
+                            }
+                          }
+                        },
+                        {
+                          "id": "noproject",
+                          "type": "block",
+                          "content": {
+                            "mod": "pqmultiplexer",
+                            "props": {
+                              "panel": "empty-project"
+                            }
+                          }
+                        },
+                        {
+                          "id": "files",
+                          "type": "block",
+                          "content": {
+                            "mod": "pq-files",
+                            "props": {
+                              "bare": true
+                            }
+                          }
                         }
-                      }
+                      ],
+                      "active": "overview"
                     },
                     {
-                      "id": "review",
-                      "type": "block",
-                      "content": {
-                        "mod": "pqmultiplexer",
-                        "props": {
-                          "panel": "review"
+                      "id": "dgroup",
+                      "type": "column",
+                      "resizable": false,
+                      "size": {
+                        "px": 288
+                      },
+                      "min": 28,
+                      "hidden": true,
+                      "children": [
+                        {
+                          "id": "drawerbar",
+                          "type": "block",
+                          "content": {
+                            "mod": "pqmultiplexer",
+                            "props": {
+                              "panel": "drawerbar"
+                            }
+                          },
+                          "size": {
+                            "px": 28
+                          },
+                          "border": {
+                            "width": 1,
+                            "color": "border"
+                          }
+                        },
+                        {
+                          "id": "drawer",
+                          "type": "block",
+                          "content": {
+                            "terminal": "t999"
+                          }
                         }
-                      }
-                    },
-                    {
-                      "id": "agent",
-                      "type": "block",
-                      "content": {
-                        "agent": "focused"
-                      }
-                    },
-                    {
-                      "id": "waiting",
-                      "type": "block",
-                      "content": {
-                        "mod": "pqmultiplexer",
-                        "props": {
-                          "panel": "waiting"
-                        }
-                      }
-                    },
-                    {
-                      "id": "noagent",
-                      "type": "block",
-                      "content": {
-                        "mod": "pqmultiplexer",
-                        "props": {
-                          "panel": "empty-agent"
-                        }
-                      }
-                    },
-                    {
-                      "id": "noterm",
-                      "type": "block",
-                      "content": {
-                        "mod": "pqmultiplexer",
-                        "props": {
-                          "panel": "empty-terminal"
-                        }
-                      }
-                    },
-                    {
-                      "id": "changes",
-                      "type": "block",
-                      "content": {
-                        "mod": "pq-changes",
-                        "props": {
-                          "bare": true
-                        }
-                      }
-                    },
-                    {
-                      "id": "noproject",
-                      "type": "block",
-                      "content": {
-                        "mod": "pqmultiplexer",
-                        "props": {
-                          "panel": "empty-project"
-                        }
-                      }
-                    },
-                    {
-                      "id": "files",
-                      "type": "block",
-                      "content": {
-                        "mod": "pq-files",
-                        "props": {
-                          "bare": true
-                        }
-                      }
+                      ]
                     }
-                  ],
-                  "active": "overview"
-                },
-                {
-                  "id": "drawerbar",
-                  "type": "block",
-                  "content": {
-                    "mod": "pqmultiplexer",
-                    "props": {
-                      "panel": "drawerbar"
-                    }
-                  },
-                  "size": {
-                    "px": 28
-                  },
-                  "hidden": true,
-                  "border": {
-                    "width": 1,
-                    "color": "border"
-                  }
-                },
-                {
-                  "id": "drawer",
-                  "type": "block",
-                  "content": {
-                    "terminal": "t999"
-                  },
-                  "size": {
-                    "px": 260
-                  },
-                  "min": 90,
-                  "hidden": true
+                  ]
                 }
-              ]
+              ],
+              "resizable": false
             },
             {
               "id": "side",
@@ -284,12 +299,14 @@
                     }
                   ]
                 }
-              ]
+              ],
+              "resizable": false
             }
           ]
         }
       ],
-      "background": "#1c1c1fc2"
+      "background": "#1c1c1fc2",
+      "resizable": false
     }
   ],
   "title": "PqMultiplexer",

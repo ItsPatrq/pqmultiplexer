@@ -13,7 +13,7 @@ import { agents, checking, closeOverlay, exec, readTextFile, watchFolder, focuse
 // may land a moment later, so a read returns this copy's own write until Herdr's copy shows it, for
 // up to 1 s. If Herdr's copy changes to anything else (another panel wrote it), that wins.
 const OWN = new Set(["pqmux.view", "pqmux.agentsel", "pqmux.term", "pqmux.watch", "pqmux.waitcard", "pqmux.expect",
-  "pqmux.focusing", "pqmux.project", "pqmux.agentlike", "pqmux.order"]);
+  "pqmux.focusing", "pqmux.project", "pqmux.order", "pqmux.owner", "pqmux.tscope", "pqmux.drawer", "pqmux.pfocus", "pqmux.tname", "pqmux.kind", "pqmux.sidewide"]);
 const recent = new Map();   // key -> {value, json, before (Herdr's copy then, as JSON), at}
 function shared(key) {
   const w = recent.get(key);
@@ -397,15 +397,48 @@ const iconBtn = (t, id, tip, glyph, fn) => div().id(id).flex_none().px(6).py(2).
 // a process tab's mark: running (green, not the attention yellow), done (grey), or failed with its exit code
 const procState = (t, e) => (e.exit == null ? ["▶", t.done] : e.exit === 0 ? ["✓", t.dim] : [`✗ ${e.exit}`, t.ansi1 || "#e5534b"]);
 // terminals' names: a process its name, a shell its own title, else "shell", "shell 2", … in order
+// Terminal names stay put: a process keeps its name, a renamed pane its name, every other shell
+// "shell", "shell 2"... by a number it gets once (pqmux.tname {pane: n}, the lowest free one in
+// its workstream), so names don't change with the command that runs. That command shows beside the
+// name, dim, while it runs (runningCmd).
 function shellNames(shells, procs) {
+  const nums = shared("pqmux.tname") || {};
+  let next = null;
+  const used = new Set();
   const out = {};
-  let k = 0;
   for (const p of shells) {
     if (procs[p.pane]) { out[p.pane] = procs[p.pane].name; continue; }
-    const own = p.name || (p.title && p.title !== p.terminal && !/^[\w.-]+@[\w.-]+/.test(p.title) && p.title !== base(p.cwd) ? p.title : null);
-    out[p.pane] = own || (++k === 1 ? "shell" : `shell ${k}`);
+    if (p.name) { out[p.pane] = p.name; continue; }
+    let n = (next || nums)[p.pane];
+    if (!n || used.has(n)) {   // new, or moved to an owner where its number is taken
+      const taken = new Set([...used, ...shells.map((x) => (next || nums)[x.pane]).filter((m) => m && m !== n)]);
+      n = 1; while (taken.has(n)) n++;
+      (next = next || { ...nums })[p.pane] = n;
+    }
+    used.add(n);
+    out[p.pane] = n === 1 ? "shell" : `shell ${n}`;
   }
+  if (next) setShared("pqmux.tname", next);
   return out;
+}
+// what a shell runs now, short, from its title (null when it sits at a prompt)
+function runningCmd(p) {
+  const tt = p.title || "";
+  if (!tt || tt === p.terminal || /^[\w.-]+@[\w.-]+/.test(tt) || /^[~/]/.test(tt) || tt === base(p.cwd)) return null;
+  return shortCmd(tt);
+}
+// a command line, short: its first real command, at most 32 chars
+function shortCmd(title) {
+  const segs = String(title).split(/;|&&|\|\||\|/).map((x) => x.trim()).filter(Boolean);
+  // set-up steps (cd, export, mkdir, echo…) aren't what runs long: name the first real command
+  const real = segs.find((x) => !/^(cd|export|source|\.|mkdir|echo|printf|touch|clear|set)(\s|$)|^[A-Za-z_][A-Za-z0-9_]*=/.test(x)) || segs[0] || String(title);
+  const first = real.replace(/^((time|sudo|caffeinate|nohup|exec)\s+)+/, "");
+  return first.length > 32 ? first.slice(0, 31) + "…" : first;
+}
+// names numbered across the workstream (no two terminals of one tab share a name, whoever owns
+// them), the same in the tabs, the tree and the drawer bar
+function namesFor(tp, procs) {
+  return shellNames(tp.allShells || [], procs);
 }
 const linkBtn = (t, id, label, tip, fn, size = 11.5) => div().id(id).flex_none().px(5).rounded(5).text_size(size).text_color(t.dim)
   .hover((s) => s.bg(t.raised).text_color(t.foreground)).tooltip(tip)
@@ -512,15 +545,48 @@ function shownTab() {
   const sp = spaces().find((s) => s.active);
   return sp?.tabs.find((x) => x.active) || null;
 }
+// An agent is a pane where an agent runs now (Herdr reports it), or one started as an agent in
+// the last 30 s that hasn't registered yet. Nothing sticks: a pane whose Claude quit is a shell.
+function startingPanes() {
+  return new Set(expected().filter((e) => e.kind === "agent" && e.pane).map((e) => e.pane));
+}
+// Terminals belong to an agent (pqmux.owner {shell pane: agent pane}, set when the terminal is
+// started for it) or to the workstream ("detached": started from the workstream, a script, or
+// whose agent is gone). The terminals column shows one owner's terminals at a time: the shown
+// agent's, or the workstream's detached ones (pqmux.tscope {tabId: "detached"}). A terminal shows
+// in one place only: the drawer's is not also a column tab.
+// tp: {all, agents, allShells, shells (the shown owner's), detached, scope (owner key), keyOf}
 function tabPanes(tabId) {
-  const like = new Set(shared("pqmux.agentlike") || []);
   const ag = agents();
   const byPane = new Set(ag.map((a) => a.pane)), byTerm = new Set(ag.map((a) => a.address));
+  const starting = startingPanes();
+  // a pane opened here as a terminal stays one, even while Claude runs in it (pqmux.kind)
+  const kind = shared("pqmux.kind") || {};
   const ps = keepOrder(`tab:${tabId}`, allPanes().filter((p) => p.tab === tabId && p.terminal), (p) => p.pane);
-  const isAgent = (p) => byPane.has(p.pane) || byTerm.has(p.terminal) || like.has(p.pane)
-    || Boolean(p.program?.agent) || (p.app || "").startsWith("claude");
-  return { all: ps, agents: ps.filter(isAgent), shells: ps.filter((p) => !isAgent(p)) };
+  const isAgent = (p) => kind[p.pane] !== "terminal" && (byPane.has(p.pane) || byTerm.has(p.terminal) || starting.has(p.pane)
+    || Boolean(p.program?.agent) || (p.app || "").startsWith("claude"));
+  const agentsL = ps.filter(isAgent), shellsL = ps.filter((p) => !isAgent(p));
+  const ap = new Set(agentsL.map((p) => p.pane));
+  const owner = shared("pqmux.owner") || {};
+  const keyOf = (p) => (ap.has(owner[p.pane]) ? owner[p.pane] : `ws:${tabId}`);
+  const tp = { all: ps, agents: agentsL, allShells: shellsL, keyOf };
+  const scoped = (shared("pqmux.tscope") || {})[tabId] === "detached" || !agentsL.length;
+  const a = scoped ? null : agentFor(tabId, tp) || agentsL[0].terminal;
+  tp.scope = a ? agentsL.find((p) => p.terminal === a).pane : `ws:${tabId}`;
+  tp.shells = shellsL.filter((p) => keyOf(p) === tp.scope);
+  tp.detached = shellsL.filter((p) => keyOf(p) === `ws:${tabId}`);
+  return tp;
 }
+const isDetachedScope = (tp) => String(tp.scope).startsWith("ws:");
+function setScope(tabId, detached) {
+  const cur = (shared("pqmux.tscope") || {})[tabId] === "detached";
+  if (cur === detached) return;
+  const m = { ...(shared("pqmux.tscope") || {}) };
+  if (detached) m[tabId] = "detached"; else delete m[tabId];
+  setShared("pqmux.tscope", m);
+}
+// the owner a new terminal in the shown tab gets: the shown agent, or none in the detached scope
+function ownerFor(tp) { return isDetachedScope(tp) ? null : tp.scope; }
 function findNode(n, id) {
   if (!n || typeof n !== "object") return null;
   if (n.id === id) return n;
@@ -560,10 +626,17 @@ function setTerminalBlock(addr) {
 // the workstream's terminals under the agent (ctrl-`). Layouts installed before this get reshaped.
 const DRAWER_BORDER = { width: 1, color: "border" };
 const hasChild = (n, id) => Boolean(n?.children?.some((c) => c.id === id));
+// Only boundaries worth dragging can be dragged: the columns' widths, and the agent / drawer edge.
+// Bars (view bar, tab lanes, the drawer's header) sit in columns with resizable: false.
+//   main: agenttabs / body[ view / dgroup[ drawerbar / drawer ] ]   (dgroup: px = bar + drawer)
+const FIXED = ["nav", "features-col", "work", "main", "side", "dgroup"];
+const DBAR = 28, DRAWER_PX = 260;
 function layoutOk(tree) {
-  const main = findNode(tree, "main");
-  return ["agenttabs", "view", "drawerbar", "drawer"].every((id) => hasChild(main, id))
-    && hasChild(findNode(tree, "side"), "sidetabs") && hasChild(findNode(tree, "sidestack"), "terminal");
+  const main = findNode(tree, "main"), body = findNode(tree, "body"), dg = findNode(tree, "dgroup");
+  return hasChild(main, "agenttabs") && hasChild(main, "body") && hasChild(body, "view") && hasChild(body, "dgroup")
+    && hasChild(dg, "drawerbar") && hasChild(dg, "drawer")
+    && hasChild(findNode(tree, "side"), "sidetabs") && hasChild(findNode(tree, "sidestack"), "terminal")
+    && FIXED.every((id) => !findNode(tree, id) || findNode(tree, id).resizable === false);
 }
 function shapeLayout(tree) {
   const col = findNode(tree, "work");
@@ -576,43 +649,98 @@ function shapeLayout(tree) {
     return n;
   };
   const term = take("terminal", () => ({ id: "terminal", type: "block", content: { terminal: NO_TERM } }));
-  const drawer = take("drawer", () => ({ id: "drawer", type: "block", content: { terminal: NO_TERM }, hidden: true }));
-  Object.assign(drawer, { size: { px: 260 }, min: 90 });
-  delete drawer.border;   // the header over it carries the line
+  const drawer = take("drawer", () => ({ id: "drawer", type: "block", content: { terminal: NO_TERM } }));
+  delete drawer.size; delete drawer.min; delete drawer.border; delete drawer.hidden;   // fills its group
   const lane = (id, panel) => take(id, () => ({ id, type: "block", content: { mod: "pqmultiplexer", props: { panel } } }));
   const tabs = lane("sidetabs", "sidetabs");
   const atabs = lane("agenttabs", "agenttabs");
   tabs.size = atabs.size = { px: 38 };
   const dbar = lane("drawerbar", "drawerbar");
-  Object.assign(dbar, { size: { px: 28 }, hidden: Boolean(drawer.hidden), border: DRAWER_BORDER });
+  Object.assign(dbar, { size: { px: DBAR }, border: DRAWER_BORDER });
+  delete dbar.hidden;
   const bar = findNode(tree, "sessions");
   if (bar) bar.size = { px: 38 };
   const empty = take("sideempty", () => ({ id: "sideempty", type: "block", content: { mod: "pqmultiplexer", props: { panel: "empty-side" } } }));
   const side = take("side", () => ({ id: "side", type: "column", size: { px: 620 }, min: 240 }));
   take("view", () => view);
-  for (const id of ["split", "main", "sidestack"]) take(id, () => null);
+  const old = findNode(tree, "dgroup");
+  for (const id of ["split", "main", "body", "dgroup", "sidestack"]) take(id, () => null);
+  const dgroup = { id: "dgroup", type: "column", resizable: false, size: old?.size || { px: DBAR + DRAWER_PX }, min: DBAR, hidden: old ? Boolean(old.hidden) : true, children: [dbar, drawer] };
   side.children = [tabs, { id: "sidestack", type: "stack", active: "terminal", children: [term, empty] }];
-  col.children.push({ id: "split", type: "row", children: [{ id: "main", type: "column", children: [atabs, view, dbar, drawer] }, side] });
+  col.children.push({ id: "split", type: "row", children: [
+    { id: "main", type: "column", children: [atabs, { id: "body", type: "column", children: [view, dgroup] }] }, side] });
+  for (const id of FIXED) { const n = findNode(tree, id); if (n) n.resizable = false; }
 }
-// the drawer's terminal (null: closed) and whether the side column shows, in one layout change
-function setPanes(drawerAddr, sideOpen) {
+// the drawer's terminal (null: nothing pinned), whether it is collapsed (its bar stays, the terminal
+// block hides) and whether the side column shows, in one layout change. The group's height is the
+// bar plus the drawer; dragging its top edge sets it, kept in pqmux.drawerpx across collapses.
+// barHidden: the agents bar hides while the tab has no agent at all (see agentBarHidden)
+function setPanes(drawerAddr, sideOpen, collapsedDrawer = false, barHidden = false) {
   const want = drawerAddr || NO_TERM;
+  const pxNow = (tree) => findNode(tree, "dgroup")?.size?.px || 0;
+  const wantPx = (tree) => (collapsedDrawer ? DBAR : pxNow(tree) > DBAR + 40 ? pxNow(tree) : shared("pqmux.drawerpx") || DBAR + DRAWER_PX);
   const ok = (tree) => {
-    const d = findNode(tree, "drawer"), s = findNode(tree, "side");
-    return layoutOk(tree) && d.content?.terminal === want && Boolean(d.hidden) === !drawerAddr
-      && Boolean(findNode(tree, "drawerbar").hidden) === !drawerAddr && Boolean(s.hidden) === !sideOpen;
+    const d = findNode(tree, "drawer"), g = findNode(tree, "dgroup"), s = findNode(tree, "side");
+    return layoutOk(tree) && d.content?.terminal === want && Boolean(g.hidden) === !drawerAddr
+      && Boolean(d.hidden) === Boolean(collapsedDrawer) && (!drawerAddr || pxNow(tree) === wantPx(tree)) && Boolean(s.hidden) === !sideOpen
+      && Boolean(findNode(tree, "agenttabs")?.hidden) === barHidden;
   };
-  if (ok(treeNow())) return;
+  const cur = treeNow();
+  if (pxNow(cur) > DBAR + 40 && pxNow(cur) !== shared("pqmux.drawerpx")) setShared("pqmux.drawerpx", pxNow(cur));   // a drag
+  if (ok(cur)) return;
   editTree((tree) => {
     if (!layoutOk(tree)) shapeLayout(tree);
     if (!layoutOk(tree)) return false;
-    const d = findNode(tree, "drawer");
+    const d = findNode(tree, "drawer"), g = findNode(tree, "dgroup");
     d.content = { terminal: want };
-    d.hidden = findNode(tree, "drawerbar").hidden = !drawerAddr;
+    d.hidden = Boolean(collapsedDrawer);
+    g.hidden = !drawerAddr;
+    if (drawerAddr) g.size = { px: wantPx(tree) };
     findNode(tree, "side").hidden = !sideOpen;
+    findNode(tree, "agenttabs").hidden = barHidden;
   });
 }
-const sideOpen = () => shared("pqmux.side") !== "closed";
+// the drawer of the shown tab as setPanes wants it
+function applyPanes(tab, side = sideOpen()) {
+  const tp = tab ? tabPanes(tab.id) : NO_PANES;
+  const d = tab ? drawerFor(tab.id, tp) : null;
+  setPanes(d, side, Boolean(d) && drawerCollapsed(tp), agentBarHidden(tab, tp, side));
+}
+// Review and Changes want the width: the column stays hidden there unless opened there
+// (pqmux.sidewide "open"); the other views follow pqmux.side
+const WIDE_VIEWS = ["review", "changes"];
+const wideView = () => WIDE_VIEWS.includes(wantedView());
+// The agents bar only when there is an agent to show: none in the tab (none starting, none of this
+// workstream in another tab) and the terminals column open (the bar holds the way back to it
+// otherwise) hides it. Another project's tab or a workstream with no tab keeps it: it names where
+// you are.
+function agentBarHidden(tab, tp, side) {
+  if (!tab || !tp.all.length || tp.agents.length || !side || startingAgent(tab.id)) return false;
+  const ws = shared("pqmux.ws");
+  return !liveSessions().some((x) => x.a.tab !== tab.id && ws?.path && x.cwd && within(x.cwd, ws.path));
+}
+const sideOpen = () => (wideView() ? shared("pqmux.sidewide") === "open" : shared("pqmux.side") !== "closed");
+const setSide = (open) => (wideView() ? setShared("pqmux.sidewide", open ? "open" : "closed") : setShared("pqmux.side", open ? "open" : "closed"));
+// Focus a terminal only once a visible block shows it (the drawer, or the side column's terminal
+// block). Before that (layout.set lands a moment later; the side stack may still show its "no
+// terminals" card) pane.focus takes the bare pane, and the agent block then shows that shell in
+// place of the agent. pqmux.pfocus {addr, at}: waiting, up to 3 s; syncPass finishes it.
+function shownInBlock(addr) {
+  const tree = layout();
+  const d = findNode(tree, "drawer"), tb = findNode(tree, "terminal");
+  if (d && !d.hidden && !findNode(tree, "dgroup")?.hidden && d.content?.terminal === addr) return true;
+  return Boolean(tb && tb.content?.terminal === addr && findNode(tree, "sidestack")?.active === "terminal" && !findNode(tree, "side")?.hidden);
+}
+function focusTerm(addr) {
+  if (shownInBlock(addr)) { if (shared("pqmux.pfocus")) setShared("pqmux.pfocus", null); run("pane.focus", { terminal: addr }); return; }
+  setShared("pqmux.pfocus", { addr, at: Date.now() });
+}
+function pendingFocus() {
+  const f = shared("pqmux.pfocus");
+  if (!f) return;
+  if (Date.now() - f.at > 3000) { setShared("pqmux.pfocus", null); return; }
+  if (shownInBlock(f.addr)) { setShared("pqmux.pfocus", null); run("pane.focus", { terminal: f.addr }); }
+}
 // the side column's card: the terminal block, or "no terminals" with a button
 function selectSide(child) {
   if (findNode(treeNow(), "sidestack")?.active !== child) run("layout.select", { stack: "sidestack", child });
@@ -620,46 +748,72 @@ function selectSide(child) {
 // cmd-\: show or hide the terminals column
 function toggleSide() {
   const open = !sideOpen();
-  setShared("pqmux.side", open ? "open" : "closed");
+  setSide(open);
   const tab = shownTab();
-  setPanes(tab ? drawerFor(tab.id, tabPanes(tab.id)) : null, open);
+  applyPanes(tab, open);
   if (!open && tab) { const a = agentFor(tab.id, tabPanes(tab.id)); if (a) run("agent.focus", { terminal: a }); }
 }
 
 // ---------------------------------------------------------------- the drawer
-// A terminal of the workstream pinned under the agent (a dev server, tests); ctrl-` opens and closes it.
-function drawerFor(tabId, tp) {
-  const d = (shared("pqmux.drawer") || {})[tabId];
-  return d?.open && tp.shells.some((p) => p.terminal === d.addr) ? d.addr : null;
+// Every terminal has one home: the terminals column, or "below" its agent (the drawer: one pinned
+// terminal per agent, a dev server or tests). It changes home only by an explicit move ("Pin under
+// the agent" / "move to column"); hiding the drawer collapses it to its bar and the terminal stays
+// below. pqmux.drawer {agent pane: {addr, collapsed}}; detached terminals are never pinned.
+function drawerEntry(tp) {
+  if (isDetachedScope(tp)) return null;
+  const d = (shared("pqmux.drawer") || {})[tp.scope];
+  return d && d.open !== false && tp.shells.some((p) => p.terminal === d.addr) ? d : null;   // open:false: old "unpinned"
 }
-function setDrawer(addr) { setPanes(addr, sideOpen()); }
+// pinned under some agent (its home is "below")
+const isPinned = (addr) => Object.values(shared("pqmux.drawer") || {}).some((d) => d && d.open !== false && d.addr === addr);
+// the pinned terminal of the shown agent (collapsed or not), else null
+function drawerFor(tabId, tp) { return drawerEntry(tp)?.addr || null; }
+const drawerCollapsed = (tp) => Boolean(drawerEntry(tp)?.collapsed);
+// the drawer's terminal when it shows (pinned and expanded)
+function drawerOpen(tabId, tp) { return drawerFor(tabId, tp) && !drawerCollapsed(tp) ? drawerFor(tabId, tp) : null; }
 function pinDrawer(tabId, addr) {
-  setIn("pqmux.drawer", tabId, { addr, open: true });
-  setDrawer(addr);
-  run("pane.focus", { terminal: addr });
+  const mp = allPanes().find((p) => p.terminal === addr);
+  const tp = tabPanes(tabId);
+  const key = mp ? tp.keyOf(mp) : tp.scope;
+  if (String(key).startsWith("ws:")) {
+    notify({ title: "Detached terminals stay detached", body: "Only an agent's own terminals pin under it. Open one with + shell in its terminals column.", level: "warning", timeout: 4000 });
+    return;
+  }
+  setScope(tabId, false);
+  setIn("pqmux.drawer", key, { addr, collapsed: false });   // another pinned one goes back to the column
+  applyPanes(shownTab());
+  focusTerm(addr);
 }
-// ctrl-`: close the drawer; open it again; else pin a running process, a shell the view isn't
-// showing, or a new shell (a quick one for a command or two: close its tab with cmd-w)
+// a pinned terminal back to its owner's column (key: the owner; default the shown agent)
+function unpinDrawer(tabId, key) {
+  const tp = tabPanes(tabId);
+  const k = key || tp.scope;
+  const addr = (shared("pqmux.drawer") || {})[k]?.addr;
+  if (!addr) return;
+  const m = { ...(shared("pqmux.drawer") || {}) };
+  delete m[k];
+  setShared("pqmux.drawer", m);
+  openSide();
+  showShell(tabId, addr);
+}
+// ctrl-`: collapse / expand the pinned terminal; nothing pinned: a new shell pinned under the agent.
+// It never moves a terminal out of the column. In the detached scope it does nothing.
 function toggleDrawer() {
   const tab = shownTab();
   if (!tab || shownTabPanes().away) return;
   const tp = tabPanes(tab.id);
-  const d = (shared("pqmux.drawer") || {})[tab.id];
-  if (drawerFor(tab.id, tp)) {
-    setIn("pqmux.drawer", tab.id, { ...d, open: false });
-    setDrawer(null);
-    const a = agentFor(tab.id, tp);
-    if (a && wantedView() === "agent") run("agent.focus", { terminal: a });
+  if (isDetachedScope(tp)) return;
+  const d = drawerEntry(tp);
+  if (d) {
+    const collapse = !d.collapsed;
+    setIn("pqmux.drawer", tp.scope, { ...d, collapsed: collapse });
+    applyPanes(tab);
+    if (collapse) { const a = agentFor(tab.id, tp); if (a && wantedView() === "agent") run("agent.focus", { terminal: a }); }
+    else focusTerm(d.addr);
     return;
   }
-  if (d && tp.shells.some((p) => p.terminal === d.addr)) { pinDrawer(tab.id, d.addr); return; }
-  const main = sideOpen() ? terminalBlock() : null;   // the one the side column shows stays there
-  const procs = shared("pqmux.procs") || {};
-  const free = tp.shells.filter((p) => p.terminal !== main);
-  const pick = free.find((p) => procs[p.pane] && procs[p.pane].exit == null) || free.find((p) => !procs[p.pane]);
-  if (pick) { pinDrawer(tab.id, pick.terminal); return; }
   if (!tp.all.length) return;
-  splitIn(tab.id, "terminal", termArgv(tabWs(tab.id)), { drawer: true });
+  splitIn(tab.id, "terminal", termArgv(tabWs(tab.id)), { drawer: true, owner: tp.scope });
 }
 // the selected workstream when the tab is its, for its ports and Compose name
 function tabWs(tabId) {
@@ -682,7 +836,7 @@ const newProc = (name, cmd) => ({ id: `${Date.now().toString(36)}${Math.random()
 async function pollProcs(tp, ports = true) {
   const procs = shared("pqmux.procs") || {};
   const ended = {};
-  const mine = tp.shells.filter((p) => procs[p.pane]);
+  const mine = tp.allShells.filter((p) => procs[p.pane]);
   for (const p of mine) {
     const e = procs[p.pane];
     if (e.exit != null) continue;
@@ -728,7 +882,7 @@ function goTab(sp, tb, view, ws) {
   wantView(view, ws);
   const tp = tabPanes(tb.id);
   const agent = agentFor(tb.id, tp) || tp.agents[0]?.terminal;
-  const want = (shared("pqmux.term") || {})[tb.id];
+  const want = (shared("pqmux.term") || {})[tp.scope];
   const shell = tp.shells.find((p) => p.terminal === want)?.terminal || tp.shells[0]?.terminal;
   if (view === "agent" && agent) { showAgent(tb.id, agent); return; }
   // with nothing to focus there: a panel takes focus first (a placeholder child), then the tab switch
@@ -738,7 +892,7 @@ function goTab(sp, tb, view, ws) {
     if (agent) run("agent.focus", { terminal: agent }); else viaPanel();
     pickShell(tb.id, shell);
     openSide();
-    run("pane.focus", { terminal: shell });
+    focusTerm(shell);
     return;
   }
   viaPanel();
@@ -755,10 +909,26 @@ function focusAgent(addr) {
   setShared("pqmux.focusing", { addr, at: Date.now() });
   run("agent.focus", { terminal: addr });
 }
-// the agent clicked in the last 1.5 s (Herdr hasn't reported its focus yet), else null
+// the agent clicked in the last 1.5 s (Herdr hasn't reported its focus yet), else null. A new
+// agent still starting (Herdr can't focus it until Claude registers) stays the picked one until it
+// registers, up to 20 s: syncPass then focuses it (see refocus). Without that the strip and the
+// keys fell back to the old agent for the seconds Claude took to start.
 function clickedAgent() {
   const f = shared("pqmux.focusing");
-  return f && Date.now() - f.at < 1500 ? f.addr : null;
+  if (!f) return null;
+  const age = Date.now() - f.at;
+  if (age < 1500) return f.addr;
+  const starting = age < 20000 && !f.landed && allPanes().some((p) => p.terminal === f.addr)
+    && !agents().some((a) => a.address === f.addr);
+  return starting ? f.addr : null;
+}
+// a picked agent that has just registered: focus it now (agent.focus did nothing while it started)
+function refocus() {
+  const f = shared("pqmux.focusing");
+  if (!f || f.landed || Date.now() - f.at > 20000) return;
+  if (!agents().some((a) => a.address === f.addr)) return;
+  setShared("pqmux.focusing", { addr: f.addr, at: Date.now(), landed: true });
+  if (focused()?.agent !== f.addr) run("agent.focus", { terminal: f.addr });
 }
 function isFocused(a) {
   const c = clickedAgent();
@@ -827,11 +997,18 @@ function openNewProject() {
 
 // the shown tab, whether it belongs to another project than the selected one, and its panes
 // (none when away)
-const NO_PANES = { all: [], agents: [], shells: [] };
+const NO_PANES = { all: [], agents: [], shells: [], allShells: [], detached: [], scope: "ws:", keyOf: () => "ws:" };
+// the selected workstream when nothing runs in it yet (no tab of its own) while another one's tab
+// stays shown: that tab's agents, terminals and meters mustn't pass for the selected one's
+function unopenedWs(tab) {
+  const ws = shared("pqmux.ws");
+  if (!ws?.path || !tab || wsTab(ws)[1]) return null;
+  return ws;
+}
 function shownTabPanes() {
   const tab = shownTab();
   const sel = shared("pqmux.project");
-  const away = Boolean(sel) && Boolean(tab) && tabProject(tab.id, knownRoots()) !== sel;
+  const away = (Boolean(sel) && Boolean(tab) && tabProject(tab.id, knownRoots()) !== sel) || Boolean(unopenedWs(tab));
   return { tab, away, tp: tab && !away ? tabPanes(tab.id) : NO_PANES };
 }
 function showView(view, ws) {
@@ -842,7 +1019,7 @@ function showView(view, ws) {
   const child = selectChild(childFor(view, tp, { away }));
   if (view === "terminal" && !away && tab) {   // the side column's terminal, or a new one
     const a = terminalBlock();
-    if (tp.shells.some((p) => p.terminal === a)) { openSide(); run("pane.focus", { terminal: a }); }
+    if (tp.shells.some((p) => p.terminal === a)) { openSide(); focusTerm(a); }
     else if (tp.shells.length) showShell(tab.id, tp.shells.find((p) => p.terminal !== drawerFor(tab.id, tp))?.terminal || tp.shells[0].terminal);
     else newPane("terminal");
     return;
@@ -864,6 +1041,7 @@ function agentFor(tabId, tp) {
 }
 function pickAgent(tabId, addr) {
   setIn("pqmux.agentsel", tabId, addr);
+  setScope(tabId, false);   // the terminals column follows: this agent's terminals
   setShared("pqmux.view", "agent");
   remember("agent");
   showAgent(tabId, addr);
@@ -871,19 +1049,40 @@ function pickAgent(tabId, addr) {
 // a shell of the shown tab in the side column, focused (the drawer's own: focus it there)
 function showShell(tabId, addr) {
   setShared("pqmux.view", "terminal");
-  if (addr === drawerFor(tabId, tabPanes(tabId))) { run("pane.focus", { terminal: addr }); return; }
+  // the column switches to the terminal's owner: its agent (shown too) or the detached ones
+  let tp = tabPanes(tabId);
+  const mp = tp.allShells.find((p) => p.terminal === addr);
+  if (mp && tp.keyOf(mp) !== tp.scope) {
+    const key = tp.keyOf(mp);
+    if (key.startsWith("ws:")) setScope(tabId, true);
+    else {
+      const a = tp.agents.find((p) => p.pane === key);
+      setScope(tabId, false);
+      // the agent block shows Herdr's focused agent: focus the owner first, then its terminal
+      if (a) { setIn("pqmux.agentsel", tabId, a.terminal); selectChild(childFor("agent", tp, { agent: a.terminal })); focusAgent(a.terminal); }
+    }
+    tp = tabPanes(tabId);
+  }
+  if (addr === drawerFor(tabId, tp)) {   // its home is below the agent: expand it there
+    if (drawerCollapsed(tp)) { setIn("pqmux.drawer", tp.scope, { ...drawerEntry(tp), collapsed: false }); applyPanes(shownTab()); }
+    focusTerm(addr);
+    return;
+  }
   pickShell(tabId, addr);
   openSide();
-  run("pane.focus", { terminal: addr });
+  selectSide("terminal");   // the stack may show its "no terminals" card
+  focusTerm(addr);
 }
 function openSide() {
   if (sideOpen()) return;
-  setShared("pqmux.side", "open");
+  setSide(true);
   const tab = shownTab();
-  setPanes(tab ? drawerFor(tab.id, tabPanes(tab.id)) : null, true);
+  applyPanes(tab, true);
 }
 function pickShell(tabId, addr) {
-  setIn("pqmux.term", tabId, addr);
+  const tp = tabPanes(tabId);
+  const mp = tp.allShells.find((p) => p.terminal === addr);
+  setIn("pqmux.term", mp ? tp.keyOf(mp) : tp.scope, addr);
   remember("terminal");
   setTerminalBlock(addr);
 }
@@ -905,7 +1104,7 @@ function newPane(kind) {
   }
   setShared("pqmux.view", kind);
   if (kind === "terminal") openSide();
-  splitIn(tab.id, kind, kind === "agent" ? claudeArgv() : undefined);
+  splitIn(tab.id, kind, kind === "agent" ? claudeArgv() : undefined, kind === "terminal" ? { owner: ownerFor(tp) } : {});
   if (kind === "agent") selectChild(childFor("agent", tp));   // "Starting Claude", not the old session
 }
 // Every new pane starts through splitIn or startTab: they record an expectation (see expect).
@@ -960,6 +1159,13 @@ function launchIn(ws, kind, cmd, prompt, setup, name) {
     run("tab.select", { id: tab.id });
     splitIn(tab.id, kind, argv, extra);
   } else startTab(kind, { root: ws.root, space, name: ws.name, folder: ws.path, argv, ...extra });
+}
+// a terminal of the workstream that belongs to no agent ("detached"), shown in the terminals column
+function newDetached(ws) {
+  const [, tb] = wsTab(ws);
+  setShared("pqmux.ws", ws);
+  if (tb) setScope(tb.id, true);
+  launchIn(ws, "terminal");
 }
 function wsOf(root, f) {
   return { root, name: f.name, path: f.path, branch: f.branch, main: !!f.main, ports: f.ports || null,
@@ -1104,16 +1310,19 @@ async function sendTerminalToAgent(addr) {
   const mp = panes().find((p) => p.terminal === addr);
   const tab = mp ? spaces().flatMap((sp) => sp.tabs).find((x) => x.id === mp.tab) : shownTab();
   const tp = tab ? tabPanes(tab.id) : NO_PANES;
-  const agent = tab ? agentFor(tab.id, tp) : null;
+  // its own agent when it has one, else the shown one
+  const ownerKey = mp && tab ? tp.keyOf(mp) : "";
+  const agent = tp.agents.find((p) => p.pane === ownerKey)?.terminal || (tab ? agentFor(tab.id, tp) : null);
   if (!agent) { notify({ title: "No agent here", body: "Start an agent in this workstream first.", level: "warning" }); return; }
   const got = terminalText(addr);
   if (!got) { notify({ title: "Nothing to send", body: "Show the terminal first: only a terminal on screen can be read.", level: "warning" }); return; }
   if (!got.text.trim()) { notify({ title: "Nothing to send", body: "The terminal is empty.", level: "warning" }); return; }
-  const name = shellNames(tp.shells, shared("pqmux.procs") || {})[mp?.pane] || "terminal";
+  const name = namesFor(tp, shared("pqmux.procs") || {})[mp?.pane] || "terminal";
   const fence = "`".repeat(3);
   const body = `Output of the "${name}" terminal (${got.what}):\n${fence}\n${got.text}\n${fence}\n`;
   try { await exec("/bin/sh", ["-c", 'printf %s "$1" | pbcopy', "_", body]); } catch (e) { return; }
   if (wantedView() !== "agent") { setShared("pqmux.view", "agent"); remember("agent"); }
+  setIn("pqmux.agentsel", tab.id, agent);
   showAgent(tab.id, agent);
   run("pane.focus", { terminal: agent });
   run("terminal.paste", {});
@@ -1159,7 +1368,10 @@ async function finishWs(ws) {
 
 // close a pane; the last pane of a tab closes the tab (the worktree and branch stay)
 function closePane(p) {
-  const left = tabPanes(p.tab).all.length;
+  const tp = tabPanes(p.tab);
+  const left = tp.all.length;
+  const own = tp.agents.some((x) => x.pane === p.pane) ? tp.allShells.filter((x) => tp.keyOf(x) === p.pane).length : 0;
+  if (own && left > 1) notify({ title: "Agent closed", body: `Its ${own} terminal${own > 1 ? "s" : ""} moved to Detached (still running).`, timeout: 4000 });
   if (left <= 1 && p.tab) run("tab.close", { id: p.tab, confirmed: true });
   else run("pane.close", { pane: p.pane });
 }
@@ -1188,11 +1400,19 @@ function stepIn(list, cur, d) {
 // The shown workstream's tabs in two lanes: "agents" (the strip over the agent) and "terminals"
 // (the side column's tabs, the drawer's terminal included). Keys act on the lane that has the
 // keyboard: a terminal focused = terminals, else agents.
+// the pinned terminal has a lane of its own ("drawer"): ⌘1-9 pick agents there, ⇧⌘[ ] / moves do nothing
 function laneOf(tp) {
   const f = focused()?.terminal;
+  if (f && tp.all[0] && f === drawerFor(tp.all[0].tab, tp)) return "drawer";
   return tp.shells.some((p) => p.terminal === f) ? "terminals" : "agents";
 }
-const laneList = (tp, lane) => (lane === "terminals" ? tp.shells : tp.agents);
+// the terminals lane: the shown owner's terminals except the drawer's (it shows only there)
+function laneList(tp, lane) {
+  if (lane === "drawer") return [];
+  if (lane !== "terminals") return tp.agents;
+  const d = tp.all[0] ? drawerFor(tp.all[0].tab, tp) : null;
+  return tp.shells.filter((p) => p.terminal !== d);
+}
 // the lane's tab that is current: the focused one, else the shown one
 function laneCurrent(tab, tp, lane) {
   const f = focused()?.terminal;
@@ -1217,7 +1437,7 @@ function laneTab(n) {
   const tab = shownTab();
   if (!tab) return;
   const tp = tabPanes(tab.id);
-  const lane = laneOf(tp);
+  const lane = laneOf(tp) === "drawer" ? "agents" : laneOf(tp);   // from the pinned terminal: the agents
   const p = laneList(tp, lane)[n - 1];
   if (p) showInLane(tab, lane, p.terminal);
 }
@@ -1247,11 +1467,11 @@ function cycleFocus() {
   const tp = tabPanes(tab.id);
   const d = drawerFor(tab.id, tp);
   const side = sideOpen() && tp.shells.some((p) => p.terminal === terminalBlock() && p.terminal !== d) ? terminalBlock() : null;
-  const stops = [agentFor(tab.id, tp), side, d].filter(Boolean);
+  const stops = [agentFor(tab.id, tp), side, drawerOpen(tab.id, tp)].filter(Boolean);
   if (!stops.length) return;
   const next = stops[(stops.indexOf(focused()?.terminal) + 1) % stops.length];
   if (next === stops[0] && tp.agents.some((p) => p.terminal === next)) showView("agent");
-  else run("pane.focus", { terminal: next });
+  else focusTerm(next);
 }
 // cmd-w: close the tab that has the keyboard, whatever it is (agent, side terminal, drawer); with
 // a panel focused, the agent the view shows
@@ -1294,13 +1514,13 @@ function keyCommand(c) {
   if (c === "send-to-agent") {
     const { tab, tp } = shownTabPanes();
     const f = focused()?.terminal;
-    const addr = tp.shells.some((p) => p.terminal === f) ? f : tab ? drawerFor(tab.id, tp) || terminalBlock() : null;
+    const addr = tp.shells.some((p) => p.terminal === f) ? f : tab ? drawerOpen(tab.id, tp) || terminalBlock() : null;
     if (addr && tp.shells.some((p) => p.terminal === addr)) sendTerminalToAgent(addr);
     else notify({ title: "No terminal to send", body: "Focus a terminal of this workstream, then ⌥⌘↩.", level: "warning" });
     return;
   }
   // cmd-t: a new tab in the lane that has the keyboard
-  if (c === "new") { const tab = shownTab(); const lane = tab ? laneOf(tabPanes(tab.id)) : "agents"; newPane(lane === "terminals" ? "terminal" : "agent"); return; }
+  if (c === "new") { const tab = shownTab(); const lane = tab ? laneOf(tabPanes(tab.id)) : "agents"; newPane(lane === "agents" ? "agent" : "terminal"); return; }
 }
 // a small key hint on a row ("⌘1"), for the first nine
 const keyHint = (t, prefix, i) => i < 9 ? div().flex_none().text_size(10.5).text_color(t.dim).opacity(0.7).child(`${prefix}${i + 1}`) : null;
@@ -1319,6 +1539,13 @@ function openReview(req) {
 // panel takes from nextCommand). An open agent is closed first, then pqmux-history delete removes
 // the transcript, file history, prompt history lines, background-job entry, log, registry entries
 // and handoff notes. claude.ai copies (cloud / Remote Control) can't be reached from here.
+// an ended conversation, readable, in a dialog with Resume (panel "past")
+function openPast(root, h, canResume) {
+  let vh = 900, vw = 1400;
+  try { const v = globalThis.window?.viewport_size?.(); if (v) { vh = v.height; vw = v.width; } } catch (e) { /* no window */ }
+  openOverlay({ mod: "pqmultiplexer", kind: "dialog", modal: true, props: { panel: "past", root, h, canResume },
+    width: Math.min(1000, Math.max(560, vw - 160)), height: Math.max(420, Math.min(1100, vh - 120)) });
+}
 function askDelete(req) {
   post("pqmux.delete", req);
   openOverlay({ mod: "confirm", kind: "dialog", modal: true, width: 460, height: 250, props: {
@@ -1419,7 +1646,7 @@ function wsItems(ws) {
     { title: `Workstream · ${ws.name}` },
     { label: "Overview", icon: "layers", run: () => { setShared("pqmux.ws", ws); showView("overview"); } },
     { label: "New Claude agent", icon: "plus", run: () => launchIn(ws, "agent") },
-    { label: "New terminal", icon: "terminal", run: () => launchIn(ws, "terminal") },
+    { label: "New detached terminal", icon: "terminal", run: () => newDetached(ws) },
     { label: "Open in VS Code", icon: "file-text", run: () => openIn("Visual Studio Code", ws.path) },
     { label: "Reveal in Finder", icon: "folder", run: () => openIn(null, ws.path) },
     { label: "Copy path", icon: "files", run: () => copyText(ws.path) },
@@ -1455,11 +1682,24 @@ function terminalItems(addr, paneId) {
       { label: "Open conversation log", icon: "file-text", run: () => openLog(cwd || home(), info.id) },
     ] : []),
     ...(cwd ? [{ label: "Copy folder path", icon: "folder", run: () => copyText(cwd) }] : []),
-    ...(mp && !ag ? [
-      { label: "Send to the agent  ⌥⌘↩", icon: "file-text", run: () => sendTerminalToAgent(addr) },
-      { label: "Show in the terminals column", icon: "terminal", run: () => { setIn("pqmux.drawer", mp.tab, { addr, open: false }); showShell(mp.tab, addr); } },
-      { label: "Pin under the agent", icon: "terminal", run: () => pinDrawer(mp.tab, addr) },
-    ] : []),
+    ...(mp && !ag ? (() => {
+      const tp = tabPanes(mp.tab);
+      const key = tp.keyOf(mp);
+      const det = key.startsWith("ws:");
+      const shown = tp.agents.find((p) => p.terminal === agentFor(mp.tab, tp));
+      const pinned = !det && isPinned(addr);
+      return [
+        { label: "Send to the agent  ⌥⌘↩", icon: "file-text", run: () => sendTerminalToAgent(addr) },
+        ...(pinned ? [{ label: "Move to the terminals column", icon: "terminal", run: () => unpinDrawer(mp.tab, key) }]
+          : !det ? [{ label: (shared("pqmux.drawer") || {})[key]?.addr ? "Pin under its agent (the pinned one goes to the column)" : "Pin under its agent", icon: "terminal", run: () => pinDrawer(mp.tab, addr) }] : []),
+        ...(det && shown ? [{ label: "Give to the shown agent", icon: "terminal", run: () => { setIn("pqmux.owner", mp.pane, shown.pane); showShell(mp.tab, addr); } }] : []),
+        ...(!det ? [{ label: "Detach from its agent", icon: "terminal", run: () => {
+          const o = { ...(shared("pqmux.owner") || {}) }; delete o[mp.pane]; setShared("pqmux.owner", o);
+          if (pinned) { const m = { ...(shared("pqmux.drawer") || {}) }; delete m[key]; setShared("pqmux.drawer", m); }
+          showShell(mp.tab, addr);
+        } }] : []),
+      ];
+    })() : []),
     ...(mp && mp.tab === shownTab()?.id ? [
       { label: "Move left", icon: "square", run: () => moveTab(-1, addr) },
       { label: "Move right", icon: "square", run: () => moveTab(1, addr) },
@@ -1527,6 +1767,7 @@ const RENDER = {
   review: (v, t, cx) => v.renderReview(t, cx),
   menu: (v, t) => v.renderMenu(t),
   newproject: (v, t) => v.renderNewProject(t),
+  past: (v, t) => v.renderPast(t),
 };
 export default class PqMultiplexer extends View {
   init(_props, cx) {
@@ -1534,6 +1775,7 @@ export default class PqMultiplexer extends View {
     if (this.panel === "menu") { this.at = -1; this.handle = cx.focus_handle(); this.handle.focus(); return; }
     if (this.panel === "newproject") return this.initNewProject(cx);
     if (this.panel === "waiting") return this.initWaiting(cx);
+    if (this.panel === "past") return this.initPast(cx);
     this.projects = [];
     this.features = {};      // root -> [feature]
     this.history = {};       // root -> [past session] from pqmux-history
@@ -1646,7 +1888,7 @@ export default class PqMultiplexer extends View {
       cx.timer.every(3000, (cx) => {
         const { tab, tp } = shownTabPanes();
         const procs = shared("pqmux.procs") || {};
-        if (!tab || !tp.shells.some((p) => procs[p.pane])) return;
+        if (!tab || !tp.allShells.some((p) => procs[p.pane])) return;
         // exit codes even while the window is covered (a file read each); ports only when it shows
         cx.spawn(async (cx) => { await pollProcs(tp, window()?.visible !== false); cx.notify(); });
       });
@@ -1915,7 +2157,23 @@ export default class PqMultiplexer extends View {
     this.taskInput = InputState.new({ value: "" });
     this.input.on("submit", () => this.taskInput.focus());
     this.taskInput.on("submit", (_e, cx) => this.createFeature(cx));
+    // clicking elsewhere with nothing typed closes the form (moving between its two fields doesn't)
+    this.inAdd = 0;
+    for (const st of [this.input, this.taskInput]) {
+      st.on("focus", () => { this.inAdd++; });
+      st.on("blur", (_e, cx) => {
+        this.inAdd = Math.max(0, this.inAdd - 1);
+        cx.timer.after(200, (cx) => {
+          if (this.adding && !this.inAdd && !this.busy && !this.input.value().trim() && !this.taskInput.value().trim()) this.cancelAdding(cx);
+        });
+      });
+    }
     this.input.focus();
+    cx.notify();
+  }
+  cancelAdding(cx) {
+    this.adding = false;
+    this.inAdd = 0;
     cx.notify();
   }
 
@@ -2141,7 +2399,7 @@ export default class PqMultiplexer extends View {
     const base_ = (r, id, h) => (r.root === selected ? (el) => el.bg(t.selected) : (el) => el)(
       div().id(id).flex_none().rounded(8).cursor_pointer().when(h != null, (el) => el.h(h))
         .hover((s) => s.bg(r.root === selected ? t.selected : t.hover))
-        .tooltip(short(r.root))
+        .tooltip(short(r.root)).on_hover(this.hoverRow(`p-${r.root}`))
         .on_click(() => selectProject(r.root))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "project", root: r.root }, 11); }));
 
@@ -2170,7 +2428,7 @@ export default class PqMultiplexer extends View {
             .child(icon(r, 18))
             .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_medium().text_color(t.foreground).child(r.name))
             .when(r.status && r.status !== "idle", (el) => el.child(mark(t, r.status)))
-            .when(i < 9, (el) => el.child(keyHint(t, "⌃", i))))
+            .when(i < 9 && (r.root === selected || this.hov === `p-${r.root}`), (el) => el.child(keyHint(t, "⌃", i))))
           .child(h_flex().pl(26).gap(4).items_center().text_size(11.5).children(summary(r))
             .child(div().flex_1())
             .when(showCache, (el) => el.child(div().flex_none().text_size(11).text_color(kindColor(t, kind))
@@ -2182,7 +2440,7 @@ export default class PqMultiplexer extends View {
         .child(icon(r, 16))
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(r.root === selected ? t.foreground : t.muted).child(r.name))
         .child(div().flex_none().text_size(11.5).text_color(t.dim).child(r.last ? ago(r.last, now) : ""))
-        .when(i < 9, (el) => el.child(keyHint(t, "⌃", i))));
+        .when(i < 9 && (r.root === selected || this.hov === `p-${r.root}`), (el) => el.child(keyHint(t, "⌃", i))));
     const label = (text, extra) => h_flex().h(24).px(8).pt(4).items_center().justify_between().flex_none()
       .text_size(10.5).font_medium().text_color(t.dim).child(text).when(extra != null, (el) => el.child(extra));
 
@@ -2218,14 +2476,16 @@ export default class PqMultiplexer extends View {
 
     const plus = div().id("cp-add").px(6).rounded(5).text_size(15).text_color(t.dim).cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("New workstream: worktree + branch + Claude")
-      .on_click((_e, cx) => this.startAdding(cx)).child("+");
+      // the press that closed the form (a click outside it) is this click: don't open it again
+      .on_click((_e, cx) => (this.adding ? this.cancelAdding(cx) : Date.now() - (this.cancelledAt || 0) < 400 ? null : this.startAdding(cx))).child("+");
 
     const wl = feats.map((f) => wsOf(root, f));
     const wo = shared("pqmux.worder");
     if (!wo || wo.root !== root || JSON.stringify(wo.list) !== JSON.stringify(wl)) setShared("pqmux.worder", { root, list: wl });
     const rows = feats.map((f, fi) => {
       const tabs = tabsFor(space, f, feats);
-      const ss = live.filter((x) => featureOf(x.cwd, feats) === f);
+      const kinds = shared("pqmux.kind") || {};
+      const ss = live.filter((x) => featureOf(x.cwd, feats) === f && kinds[x.a.pane] !== "terminal");   // Claude in a terminal stays a terminal
       const status = worst(ss.map((x) => x.status));
       const [kind, rem, top] = groupCache(ss, now);
       const shown = shared("pqmux.ws")?.path === f.path;
@@ -2253,10 +2513,11 @@ export default class PqMultiplexer extends View {
           .child(mark(t, status))
           .child(div().flex_1().min_w(0).truncate().font_medium().text_color(tabs.length ? t.foreground : t.muted).child(f.name))
           .when(hov, (el) => el.child(linkBtn(t, `cp-s-${id}`, "+ agent", "Another Claude agent in this workstream", () => this.addSession(root, f, feats))))
+          .when(hov, (el) => el.child(linkBtn(t, `cp-t-${id}`, "+ terminal", "A detached terminal in this workstream: it belongs to no agent", () => newDetached(wsOf(root, f)))))
           .when(hov && !f.main && !tabs.length, (el) => el.child(linkBtn(t, `cp-rm-${id}`, "remove", "Remove the worktree (branch kept)", (cx) => this.removeFeature(root, f, cx))))
-          .when(Boolean(kind), (el) => el.child(div().id(`cp-wc-${id}`).flex_none().text_size(11.5).text_color(kindColor(t, kind))
+          .when(Boolean(kind) && kind !== "live", (el) => el.child(div().id(`cp-wc-${id}`).flex_none().text_size(11.5).text_color(kindColor(t, kind))
             .tooltip(kind === "new" ? "no cache yet" : cacheLong(kind, rem, top, now)).child(cacheText(kind, rem))))
-          .when(fi < 9, (el) => el.child(keyHint(t, "⌥⌘", fi))))
+          .when(fi < 9 && (shown || hov), (el) => el.child(keyHint(t, "⌥⌘", fi))))
         .when(Boolean(f.task), (el) => el.child(div().pl(20).truncate().text_size(11.5).text_color(t.muted).child(f.task)))
         .when(Boolean(f.stage || chip || git), (el) => el.child(h_flex().pl(20).gap(8).items_center().text_size(11.5)
           .when(Boolean(f.stage), (el) => el.child(div().flex_none().px(5).rounded(4).text_size(10.5)
@@ -2274,46 +2535,57 @@ export default class PqMultiplexer extends View {
       const inTabs = tabs.flatMap((tb) => tabPanes(tb.id).agents.map((p) => ss.find((x) => x.a.pane === p.pane)).filter(Boolean));
       const ordered = [...inTabs, ...ss.filter((x) => !inTabs.includes(x))];
       const procs = shared("pqmux.procs") || {};
-      // shells, then processes (each in the lanes' order), named as in the lanes
+      // terminals under their owner: each agent's nested under it, the detached ones after the
+      // agents (shells, then processes, named as in the lanes). Every terminal is listed once.
       const shellsHere = tabs.flatMap((tb) => {
-        const sh = tabPanes(tb.id).shells, nm = shellNames(sh, procs);
-        return [...sh.filter((p) => !procs[p.pane]), ...sh.filter((p) => procs[p.pane])].map((p) => ({ p, tb, name: nm[p.pane] }));
+        const tp = tabPanes(tb.id), nm = namesFor(tp, procs);
+        return [...tp.allShells.filter((p) => !procs[p.pane]), ...tp.allShells.filter((p) => procs[p.pane])]
+          .map((p) => ({ p, tb, name: nm[p.pane], key: tp.keyOf(p) }));
       });
-      const n = ordered.length + shellsHere.length;
-      const branch = (i) => div().text_size(11).text_color(t.dim).child(i === n - 1 ? "└" : "├");
+      const ownedBy = (pane) => shellsHere.filter((x) => x.key === pane);
+      const detached = shellsHere.filter((x) => x.key.startsWith("ws:"));
       const shownShell = terminalBlock();
-      const shellRows = shellsHere.map(({ p, tb, name }, j) => {
+      const ft = focused()?.terminal;
+      const shellRow = ({ p, tb, name }, last, nested) => {
         const e = procs[p.pane];
         const [mk, col] = e ? procState(t, e) : ["❯", t.dim];
-        const ft = focused()?.terminal;
         const on = shown && (shellsHere.some((x) => x.p.terminal === ft) ? p.terminal === ft : wantedView() === "terminal" && p.terminal === shownShell);
-        const d = (shared("pqmux.drawer") || {})[tb.id];
-        return h_flex().id(`cp-sh-${p.pane}`).h(24).pl(28).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+        const pinned = isPinned(p.terminal);
+        return h_flex().id(`cp-sh-${p.pane}`).h(24).pl(nested ? 46 : 28).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
           .when(on, (el) => el.bg(t.raised)).hover((s) => s.bg(t.hover))
-          .tooltip(e ? e.cmd : p.cwd || p.title)
+          .tooltip(`${e ? e.cmd : p.cwd || p.title}\n${nested ? "This agent's terminal" : "Detached: belongs to no agent"}`)
           .on_click(() => {
             const ws = wsOf(root, f);
             setShared("pqmux.ws", ws);
-            setIn("pqmux.term", tb.id, p.terminal);
             if (tb.id === shownTab()?.id) showShell(tb.id, p.terminal);
-            else goTab(spaceFor(root), tb, "terminal", ws);
+            else {   // another tab: its owner (agent or detached) first, so the column lands on it
+              const tp = tabPanes(tb.id), key = tp.keyOf(p);
+              const own = tp.agents.find((x) => x.pane === key);
+              if (own) { setIn("pqmux.agentsel", tb.id, own.terminal); setScope(tb.id, false); } else setScope(tb.id, true);
+              pickShell(tb.id, p.terminal);
+              goTab(spaceFor(root), tb, "terminal", ws);
+            }
           })
           .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "terminal", terminal: p.terminal, pane: p.pane }, 20); })
-          .child(branch(ordered.length + j))
+          .child(div().text_size(11).text_color(t.dim).child(last ? "└" : "├"))
           .child(h_flex().w(14).flex_none().items_center().justify_center().text_size(11).text_color(col).child(mk.slice(0, 1)))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(on ? t.foreground : t.muted)
-            .child(name))
+          .child(div().flex_none().max_w(110).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(name))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(runningCmd(p) || ""))
           .when(e?.exit != null && e.exit !== 0, (el) => el.child(div().flex_none().text_size(11).text_color(col).child(`exit ${e.exit}`)))
-          .when(d?.open && d.addr === p.terminal, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).tooltip("Pinned under the agent").child("pinned")));
-      });
-      const sessionRows = ordered.map((x, i) => {
+          .when(pinned, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.muted).tooltip("Pinned under its agent (the drawer)").child("⤓ pinned")));
+      };
+      const n = ordered.length;
+      const branch = (i) => div().text_size(11).text_color(t.dim).child(i === n - 1 ? "└" : "├");
+      const sessionRows = ordered.flatMap((x, i) => {
         const [k, r] = cacheKind(x.s, now, x.status);
-        return h_flex().id(`cp-ss-${x.a.address}`).h(24).pl(28).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+        const own = ownedBy(x.a.pane);
+        const row = h_flex().id(`cp-ss-${x.a.address}`).h(24).pl(28).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
           .when(isFocused(x.a), (el) => el.bg(t.raised)).hover((s) => s.bg(t.hover))
           .on_click(() => {
             const ws = wsOf(root, f);
             setShared("pqmux.ws", ws);
             focusAgent(x.a.address);
+            if (x.a.tab) { setIn("pqmux.agentsel", x.a.tab, x.a.address); setScope(x.a.tab, false); }
             if (x.a.space) run("space.select", { id: x.a.space });
             if (x.a.tab) run("tab.select", { id: x.a.tab });
             wantView("agent", ws);
@@ -2324,14 +2596,22 @@ export default class PqMultiplexer extends View {
           .child(div().flex_1().min_w(40).truncate().text_size(12).text_color(isFocused(x.a) ? t.foreground : t.muted)
             .child(x.s?.title || x.a.title || x.a.address))
           // the workstream row shows the cache; a session row only when it's about to expire
-          .when(k !== "warm", (el) => el.child(div().flex_none().text_size(11.5).text_color(kindColor(t, k)).tooltip(cacheLong(k, r, x.s, now)).child(cacheText(k, r))));
+          .when(k !== "warm" && k !== "live", (el) => el.child(div().flex_none().text_size(11.5).text_color(kindColor(t, k)).tooltip(cacheLong(k, r, x.s, now)).child(cacheText(k, r))));
+        return [row, ...own.map((y, j) => shellRow(y, j === own.length - 1, true))];
       });
+      const shellRows = detached.length ? [
+        div().pl(28).pt(3).text_size(10.5).font_medium().text_color(t.dim).tooltip("Terminals of this workstream that belong to no agent").child("DETACHED"),
+        ...detached.map((y, j) => shellRow(y, j === detached.length - 1, false))] : [];
       return v_flex().gap(1).child(head).children(sessionRows).children(shellRows);
     });
 
     return v_flex().size_full().min_h(0).text_size(13)
       .child(this.heading(t, h_flex().gap(6).child("Workstreams").child(div().text_color(t.muted).child(base(root))), plus))
-      .when(this.adding, (el) => el.child(v_flex().px(10).pb(8).gap(4)
+      .when(this.adding, (el) => el.child(v_flex().id("cp-adding").px(10).pb(8).gap(4)
+        .on_key_down((e, cx) => { if (e.key === "escape") this.cancelAdding(cx); })
+        .on_mouse_down_out((_e, cx) => {   // a click outside with nothing typed closes it (also when focus never came)
+          if (!this.busy && !this.input.value().trim() && !this.taskInput.value().trim()) { this.cancelAdding(cx); this.cancelledAt = Date.now(); }
+        })
         .child(div().text_size(11).text_color(t.dim).child("Name"))
         .child(Input.new(this.input).h(30).px(8).rounded(7).border_1().border_color(t.accent).bg(t.background).text_size(12.5).text_color(t.foreground))
         .child(div().pt(2).text_size(11).text_color(t.dim).child("Task: Claude's first message (optional)"))
@@ -2355,15 +2635,14 @@ export default class PqMultiplexer extends View {
       const canResume = h.transcript_exists && (h.cwds || []).some((c) => projectOf(c, [root]) === root);
       const title = h.title || (h.first_prompt || "").split("\n")[0] || "(untitled)";
       const hov = this.hov === `h-${id}`;
-      return v_flex().id(`cp-h-${id}`).px(8).py(4).gap(1).rounded(7).hover((s) => s.bg(t.hover))
+      return v_flex().id(`cp-h-${id}`).px(8).py(4).gap(1).rounded(7).cursor_pointer().hover((s) => s.bg(t.hover))
         .on_hover(this.hoverRow(`h-${id}`))
-        .tooltip(`${h.first_prompt || ""}\n\n${h.id}`.trim())
+        .on_click(() => openPast(root, h, canResume))
+        .tooltip(`${h.first_prompt || ""}\n\n${h.id}\nclick: read the conversation`.trim())
         .child(h_flex().gap(6).items_center()
-          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(title))
-          .when(hov && canResume, (el) => el.child(linkBtn(t, `cp-hr-${id}`, "resume", "Continue this conversation in a new agent tab", () => this.resumeSession(root, h))))
-          .when(hov, (el) => el.child(linkBtn(t, `cp-hd-${id}`, "delete", "Delete this conversation for good (asks first)", () => askDelete({ id: h.id, title })))
-            .child(linkBtn(t, `cp-hl-${id}`, "log", "Open the readable conversation in VS Code",
-              () => openIn("Visual Studio Code", h.log)))))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(title))
+          // one fixed slot: nothing appears on hover (Resume, Delete and the log are in the dialog)
+          .child(div().w(12).flex_none().text_size(12).text_color(hov ? t.foreground : t.dim).child("›")))
         .child(div().truncate().text_size(11).text_color(t.dim)
           .child([h.workstream || "-", `${h.prompts || 0} prompt${h.prompts === 1 ? "" : "s"}`, h.cost_usd ? `$${h.cost_usd.toFixed(2)}` : "", h.last_active ? `${ago(h.last_active, now)} ago` : "", !h.transcript_exists ? "log only" : ""].filter(Boolean).join(" · ")));
     });
@@ -2399,7 +2678,8 @@ export default class PqMultiplexer extends View {
     const tabRoot = tabProject(tab.id, knownRoots());
     if (tab.id !== this.syncedTab && this.syncedTab && tabRoot !== sel) setShared("pqmux.project", tabRoot || null);  // switched elsewhere
     else if (!sel && tabRoot) setShared("pqmux.project", tabRoot);   // after a reload: the shown tab's project (keys need one)
-    const away = Boolean(shared("pqmux.project")) && tabRoot !== shared("pqmux.project");
+    const away = (Boolean(shared("pqmux.project")) && tabRoot !== shared("pqmux.project")) || Boolean(unopenedWs(tab));
+    refocus();
     let tp = tabPanes(tab.id);
     for (const e of expected()) if (!e.shown && this.showExpected(e)) tp = tabPanes(tab.id);
     if (tab.id !== this.syncedTab) {   // a different workstream: show its first agent
@@ -2413,23 +2693,33 @@ export default class PqMultiplexer extends View {
     // the drawer and the side column follow the tab: its pinned terminal under the agent, its chosen
     // terminal on the right (another project's tab: neither)
     const drawer = away ? null : drawerFor(tab.id, tp);
+    // its top edge dragged nearly down to the bar: fold it (a later unfold gets the last good height)
+    const tn = treeNow(), g = findNode(tn, "dgroup");
+    if (drawer && !drawerCollapsed(tp) && g && !g.hidden && !findNode(tn, "drawer")?.hidden && (g.size?.px || 999) < DBAR + 40)
+      setIn("pqmux.drawer", tp.scope, { ...drawerEntry(tp), collapsed: true });
     const inWork = ["agent", "terminal"].includes(wantedView());
-    setPanes(inWork ? drawer : null, !away && sideOpen());   // the drawer belongs to Work
+    setPanes(inWork ? drawer : null, !away && sideOpen(), drawerCollapsed(tp), !away && agentBarHidden(tab, tp, sideOpen()));   // the drawer belongs to Work
     const shells = away ? [] : tp.shells.filter((p) => p.terminal !== drawer);
-    const want = (shared("pqmux.term") || {})[tab.id];
+    const want = (shared("pqmux.term") || {})[tp.scope];
     const cur = terminalBlock();
     const target = shells.find((p) => p.terminal === want)?.terminal
       || (shells.some((p) => p.terminal === cur) ? cur : shells[0]?.terminal);
     if (target && target !== cur) setTerminalBlock(target);
     else if (!target && cur !== NO_TERM) setTerminalBlock(NO_TERM);   // one terminal, one block
     selectSide(target ? "terminal" : "sideempty");
+    pendingFocus();
     // processes whose pane is gone
     const procs = shared("pqmux.procs") || {};
     if (Object.keys(procs).some((k) => !allPanes().some((p) => p.pane === k)))
       setShared("pqmux.procs", Object.fromEntries(Object.entries(procs).filter(([k]) => allPanes().some((p) => p.pane === k))));
-    const dr = shared("pqmux.drawer") || {};   // drawers of closed tabs
-    if (Object.keys(dr).some((k) => !allPanes().some((p) => p.tab === k)))
-      setShared("pqmux.drawer", Object.fromEntries(Object.entries(dr).filter(([k]) => allPanes().some((p) => p.tab === k))));
+    if (shared("pqmux.agentlike")) setShared("pqmux.agentlike", null);   // old sticky list: agents are live now
+    // drawers and owners of panes that are gone (a closed agent's terminals become detached)
+    const alive = new Set(allPanes().map((p) => p.pane));
+    for (const key of ["pqmux.drawer", "pqmux.owner", "pqmux.tname", "pqmux.kind"]) {
+      const m = shared(key) || {};
+      const keep = ([k, v]) => alive.has(k) && (key === "pqmux.owner" ? alive.has(v) : key === "pqmux.tname" || key === "pqmux.kind" || (v && v.open !== false));   // open:false: old "unpinned"
+      if (alive.size && !Object.entries(m).every(keep)) setShared(key, Object.fromEntries(Object.entries(m).filter(keep)));
+    }
     // pane orders: drop panes that are gone ("projects" stays: a project that opens again goes back to its place)
     const panesNow = new Set(allPanes().map((p) => p.pane));
     let pruned = false;
@@ -2475,23 +2765,29 @@ export default class PqMultiplexer extends View {
       this.ranSetup.add(e.id);
       const proc = newProc("setup", e.setup.cmd);
       // quiet: it runs beside the agent without taking the view
-      expect({ kind: "terminal", tab, known: tabPanes(tab).all.map((p) => p.pane).concat(pane.pane), quiet: true, proc });
+      expect({ kind: "terminal", tab, known: tabPanes(tab).all.map((p) => p.pane).concat(pane.pane), quiet: true, proc, owner: pane.pane });
       run("pane.split", { direction: "down", pane: pane.pane, argv: procArgv(e.setup.ws, e.setup.cmd, proc.id) });
     }
     const up = e.kind !== "agent" || agents().some((a) => a.pane === pane.pane);   // Claude is up
     // lock the pane in: a later pane in the same tab (that setup terminal) is not it
     updateExpected(e, { pane: pane.pane, tab, setup: null, shown: up });
+    if ((shared("pqmux.kind") || {})[pane.pane] !== (e.kind === "agent" ? "agent" : "terminal"))
+      setIn("pqmux.kind", pane.pane, e.kind === "agent" ? "agent" : "terminal");
     if (e.kind !== "agent") {
+      if (e.owner) setIn("pqmux.owner", pane.pane, e.owner);
       if (e.proc) setIn("pqmux.procs", pane.pane, { ...e.proc, at: Date.now() });
+      // the split focused the new shell's bare pane, and the agent block shows a focused pane: give
+      // the block its agent back first; the shell gets the keyboard once its own block shows it
+      const ag = tabPanes(tab).agents.length ? agentFor(tab, tabPanes(tab)) : null;
+      if (ag && tab === shownTab()?.id) run("agent.focus", { terminal: ag });
       if (e.drawer) pinDrawer(tab, pane.terminal);
       else if (!e.quiet) showShell(tab, pane.terminal);
       return false;
     }
-    const like = shared("pqmux.agentlike") || [];
-    const changed = !like.includes(pane.pane);
-    if (changed) setShared("pqmux.agentlike", [...like, pane.pane].slice(-50));
-    if (up) pickAgent(tab, pane.terminal);
-    return changed;
+    // picked at once, even before Claude registers: the strip marks it and the old agent isn't
+    // taken as the shown one meanwhile (clickedAgent holds it until it registers)
+    if (up || !e.pane) pickAgent(tab, pane.terminal);
+    return true;
   }
 
   // ------------------------------------------------------------- New project dialog
@@ -2599,6 +2895,56 @@ export default class PqMultiplexer extends View {
         .child(btn("np-create", np.busy ? "Creating…" : "Create project", true, (cx) => this.createProject(cx))));
   }
 
+  // ------------------------------------------------------------- an ended conversation
+  initPast(cx) {
+    const { h } = props();
+    this.features = {};   // resumeSession reads it (falls back to the shared feature list)
+    this.pastText = null;
+    this.pastErr = null;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+    cx.spawn(async (cx) => {
+      try {
+        let text = await readTextFile(h.log);
+        // a long conversation: its start (the task) and its last part (where it ended)
+        const MAX = 160000, HEAD = 20000;
+        if (text.length > MAX) {
+          const cut = text.length - (MAX - HEAD);
+          const tail = text.slice(cut);
+          text = `${text.slice(0, HEAD)}\n\n---\n\n*… ${Math.round((cut - HEAD) / 1000)}k characters in the middle left out: "Full log" opens all of it …*\n\n---\n\n${tail.slice(tail.indexOf("\n## ") + 1 || 0)}`;
+        }
+        this.pastText = text;
+      } catch (e) {
+        this.pastErr = "No readable log for this conversation.";
+      }
+      cx.notify();
+    });
+  }
+  renderPast(t) {
+    const { root, h, canResume } = props();
+    const close = () => closeOverlay(props().overlay);
+    const title = h.title || (h.first_prompt || "").split("\n")[0] || "(untitled)";
+    const meta = [h.workstream || "", `${h.prompts || 0} prompt${h.prompts === 1 ? "" : "s"}`, h.cost_usd ? `$${h.cost_usd.toFixed(2)}` : "",
+      h.last_active ? `ended ${ago(h.last_active, Date.now() / 1000)} ago` : "", h.id.slice(0, 8)].filter(Boolean).join(" · ");
+    const body = this.pastText != null
+      ? TextView.markdown(`past-${h.id}`, this.pastText).text_size(13)
+      : div().text_size(12.5).text_color(t.dim).child(this.pastErr || "reading…");
+    return v_flex().id("past").track_focus(this.handle).size_full().bg(t.background)
+      .on_key_down((e) => { if (e.key === "escape") close(); })
+      .child(h_flex().flex_none().px(18).pt(14).pb(10).gap(10).items_center().border_b_1().border_color(t.border)
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(div().truncate().text_size(15).font_semibold().text_color(t.foreground).child(title))
+          .child(div().truncate().text_size(11.5).text_color(t.dim).child(meta)))
+        .when(Boolean(canResume), (el) => el.child(textBtn(t, "past-resume", "Resume", true, () => { this.resumeSession(root, h); close(); },
+          { tip: "Continue this conversation in a new agent of its workstream" })))
+        .when(!canResume, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim)
+          .tooltip(h.transcript_exists ? "It worked outside this project" : "Its transcript is gone: only this readable log is left").child("can't resume")))
+        .child(textBtn(t, "past-del", "Delete…", false, () => { close(); askDelete({ id: h.id, title }); }, { tip: "Delete this conversation for good (asks first)" }))
+        .child(textBtn(t, "past-log", "Full log", false, () => openIn("Visual Studio Code", h.log), { tip: "Open the whole readable conversation in VS Code" }))
+        .child(textBtn(t, "past-close", "Close", false, close, { tip: "Esc" })))
+      .child(div().id("past-body").flex_1().min_h(0).px(22).py(14).overflow_y_scrollbar().child(body));
+  }
+
   renderMenu(t) {
     const items = menuItems(props());
     const actions = items.map((it, i) => [it, i]).filter(([it]) => it.run);
@@ -2655,7 +3001,7 @@ export default class PqMultiplexer extends View {
     const panesHere = allPanes().filter((p) => p.cwd && within(p.cwd, ws.path));
     const lastRun = (sc) => panesHere.map((p) => ({ p, e: procs[p.pane] })).filter((r) => r.e?.cmd === sc.cmd)
       .sort((a, b) => b.e.at - a.e.at)[0];
-    const pinnedHere = (p) => { const d = (shared("pqmux.drawer") || {})[p.tab]; return Boolean(d?.open && d.addr === p.terminal); };
+    const pinnedHere = (p) => isPinned(p.terminal);
     const scriptRow = (g, sc, i) => {
       const run_ = lastRun(sc);
       const going = run_ && run_.e.exit == null;
@@ -2672,7 +3018,7 @@ export default class PqMultiplexer extends View {
           .child(going ? "running" : run_.e.exit === 0 ? "done" : `exit ${run_.e.exit}`)))
         .when(Boolean(run_), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim)
           .child([going ? "" : `${ago(run_.e.at / 1000, now)} ago`, pinnedHere(run_.p) ? "pinned" : "",
-            `tab ${tabPanes(run_.p.tab).shells.findIndex((x) => x.pane === run_.p.pane) + 1}`].filter(Boolean).join(" · "))))
+            (() => { const tp = tabPanes(run_.p.tab); return tp.keyOf(run_.p).startsWith("ws:") ? "detached" : "agent's"; })()].filter(Boolean).join(" · "))))
         // the buttons in a fixed slot so the status column lines up
         .child(h_flex().w(120).flex_none().gap(6).justify_end()
           .when(!going, (el) => el.child(btn(`ov-sr-${g}-${i}`, "Run", false, runIt, `Run in a new terminal: ${sc.cmd}`)))
@@ -2719,7 +3065,7 @@ export default class PqMultiplexer extends View {
         .child(`Ports ${ws.ports}–${ws.ports + 9}: PORT=${ws.ports} and its own COMPOSE_PROJECT_NAME in this workstream's agents and terminals`)))
       .child(h_flex().pt(12).gap(8).flex_wrap()
         .child(btn("ov-agent", hereLive.length ? "+ agent" : "Start Claude", !hereLive.length, () => launchIn(ws, "agent"), "A new Claude Code agent in this workstream"))
-        .child(btn("ov-term", "+ shell", false, () => launchIn(ws, "terminal"), "A new terminal in this workstream"))
+        .child(btn("ov-term", "+ detached shell", false, () => newDetached(ws), "A new terminal in this workstream that belongs to no agent"))
         .when(!ws.main, (el) => el.child(btn("ov-review", "Review", false, () => showView("review"), "Diff against the base branch, comment on lines, send to the agent")))
         .when(Boolean(o?.setup), (el) => el.child(btn("ov-setup", `Set up: ${o?.setup}`, false, () => launchIn(ws, "terminal", o.setup, null, null, "setup"), "Install dependencies in a terminal")))
         .when(Boolean(o?.web?.url), (el) => el.child(btn("ov-web", `${o.web.host === "github.com" ? "GitHub" : o.web.host === "gitlab.com" ? "GitLab" : o.web.host} ↗`, false,
@@ -2783,7 +3129,9 @@ export default class PqMultiplexer extends View {
     const fileRows = files.map((f) => h_flex().id(`rv-f-${f.file}`).h(26).px(8).gap(6).flex_none().items_center().rounded(6).cursor_pointer()
       .when(f.file === sel, (el) => el.bg(t.selected)).hover((st) => st.bg(f.file === sel ? t.selected : t.hover))
       .tooltip(f.file).on_click(pick(f.file))
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(f.file.split("/").pop()))
+      .child(h_flex().flex_1().min_w(0).overflow_hidden().text_size(12)   // its folder dim, so same-named files differ
+        .when(f.file.includes("/"), (el) => el.child(div().flex_shrink(1).min_w(0).truncate().text_color(t.dim).child(f.file.slice(0, f.file.lastIndexOf("/") + 1))))
+        .child(div().flex_none().text_color(t.foreground).child(f.file.split("/").pop())))
       .when(f.new, (el) => el.child(div().text_size(10.5).text_color(t.done).child("new")))
       .child(div().flex_none().text_size(11).text_color(t.done).child(f.add != null ? `+${f.add}` : "bin"))
       .child(div().flex_none().text_size(11).text_color(t.blocked).child(f.del ? `−${f.del}` : ""))
@@ -2869,6 +3217,14 @@ export default class PqMultiplexer extends View {
 
   renderEmptyProject(t) {
     const root = shared("pqmux.project");
+    const uw = unopenedWs(shownTab());
+    if (uw) {
+      return v_flex().size_full().items_center().justify_center().gap(10)
+        .child(div().text_size(13).text_color(t.muted).child(`No agent or terminal in ${uw.name} yet`))
+        .child(h_flex().gap(8)
+          .child(textBtn(t, "cp-uw-agent", "Start Claude", true, () => launchIn(uw, "agent")))
+          .child(textBtn(t, "cp-uw-term", "Open a terminal", false, () => { setShared("pqmux.view", "terminal"); launchIn(uw, "terminal"); })));
+    }
     return v_flex().size_full().items_center().justify_center().gap(10)
       .child(div().text_size(13).text_color(t.muted).child(root ? `Nothing open in ${base(root)}` : "Pick a project"))
       .when(Boolean(root), (el) => el.child(h_flex().gap(8)
@@ -2990,10 +3346,21 @@ export default class PqMultiplexer extends View {
 
   // the terminals column with no terminal in the workstream
   renderEmptySide(t) {
-    const { tab, away } = shownTabPanes();
+    const { tab, away, tp } = shownTabPanes();
+    const det = isDetachedScope(tp);
+    const msg = away || !tab ? "Terminals of the selected workstream show here"
+      : det ? "No detached terminal in this workstream" : "This agent has no terminals";
+    // the agent has none but the workstream has detached ones: name them, one click away
+    const others = tab && !away && !det ? tp.detached : [];
+    const names = others.length ? namesFor(tp, shared("pqmux.procs") || {}) : {};
     return v_flex().size_full().items_center().pt(120).gap(10).px(16)
-      .child(div().text_size(13).text_color(t.muted).child(away || !tab ? "Terminals of the selected workstream show here" : "No terminal in this workstream"))
-      .when(Boolean(tab) && !away, (el) => el.child(textBtn(t, "cp-side-new", "+ shell", false, () => newPane("terminal"))))
+      .child(div().text_size(13).text_color(t.muted).child(msg))
+      .when(Boolean(tab) && !away, (el) => el.child(h_flex().gap(8)
+        .child(textBtn(t, "cp-side-new", det ? "+ detached shell" : "+ shell for this agent", false, () => newPane("terminal")))
+))
+      .when(others.length > 0, (el) => el.child(v_flex().pt(14).gap(6).items_center()
+        .child(div().text_size(11.5).text_color(t.dim).child(`Detached in this workstream (${others.length})`))
+        .child(h_flex().gap(6).flex_wrap().justify_center().children(others.map((p) => textBtn(t, `cp-side-det-${p.pane}`, `❯ ${names[p.pane] || "shell"}`, false, () => showShell(tab.id, p.terminal), { h: 24, px: 9, size: 12, tip: "Show it (the column switches to Detached)" }))))))
       .child(div().text_size(11.5).text_color(t.dim).child("⌘T new shell · ⌘\\ hide"));
   }
 
@@ -3017,8 +3384,10 @@ export default class PqMultiplexer extends View {
     const drawer = tab ? drawerFor(tab.id, tp) : null;
     const procs = shared("pqmux.procs") || {};
 
-    const closeX = (id, p, what) => div().id(id).px(3).rounded(4).text_size(12).text_color(t.dim)
-      .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(`Close this ${what} (ends it)`)
+    // × always there in a fixed slot (tabs never change width): faint, full on the current tab or hover
+    const closeX = (id, p, what, on) => div().id(id).w(14).flex_none().flex().justify_center().rounded(4).text_size(12)
+      .text_color(on ? t.muted : t.dim).opacity(on ? 1 : 0.45)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground).opacity(1)).tooltip(`Close this ${what} (ends it) · middle-click the tab`)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { cx.stop_propagation(); closePane(p); })
       .child("×");
@@ -3029,10 +3398,11 @@ export default class PqMultiplexer extends View {
     const tabEl = (id, on, color, l) => h_flex().id(id).h(26).pl(8).pr(4).gap(6).flex_none().items_center().rounded(6).cursor_pointer()
       .border_1().border_color(on ? (keyLane === l ? color : keyLane === "drawer" ? t.border : t.muted) : t.border).when(on && !(l === "terminals" && keyLane === "drawer"), (el) => el.bg(t.selected))
       .hover((s) => s.bg(on ? t.selected : t.hover))
-      .on_hover(this.hoverRow(id))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation());
-    const closeOn = (id, on) => canClose && (on || this.hov === id);   // × on the current or hovered tab
-    const xSlot = (show, x) => (el) => el.child(show ? x : div().w(14).flex_none());   // widths never jump
+    // the × slot: always 14 px; middle-click on the tab closes it too
+    const xSlot = (p, what, on, id) => (el) => el
+      .on_mouse_down("middle", (_e, cx) => { cx.stop_propagation(); if (canClose) closePane(p); })
+      .child(canClose ? closeX(id, p, what, on) : div().w(14).flex_none());
 
     // this workstream's agents in other app tabs (an older resume, another space): a click goes there
     const curWs = shared("pqmux.ws");
@@ -3040,8 +3410,11 @@ export default class PqMultiplexer extends View {
       ? keepOrder(`away:${tab.id}`, live.filter((x) => x.a.tab !== tab.id && x.pane && within(x.cwd, curWs.path)), (x) => x.a.pane) : [];
     const num = (i) => (el) => el.when(i != null && i < 9, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(String(i + 1))));
     const laneLabel = (name, l, tip) => div().id(`cp-lane-${l}`).flex_none().pr(2).text_size(10.5).font_medium()
-      .text_color(keyLane === l || (l === "terminals" && keyLane === "drawer") ? t.accent : t.dim).tooltip(tip).child(name.toUpperCase());
+      .text_color(keyLane === l ? t.accent : t.dim).tooltip(tip).child(name.toUpperCase());
     const curAgent = tab ? (clickedAgent() || agentFor(tab.id, tp)) : null;
+    // titles truncate only when the lane is short of room
+    const mainW = W >= 9999 ? 900 : W;   // this lane's own width (the main column)
+    const agentTitleW = Math.max(120, Math.min(420, Math.floor((mainW - 220 - (sideOpen() ? 0 : 160)) / Math.max(1, tp.agents.length + elsewhere.length)) - 90));
     const agentTab = (p, jump, i) => {
       const x = live.find((l) => l.a.pane === p.pane);
       const a = agents().find((g) => g.pane === p.pane);
@@ -3058,14 +3431,15 @@ export default class PqMultiplexer extends View {
         .when(Boolean(jump), (el) => el.opacity(0.7))
         .when(true, num(jump ? null : i))
         .child(mark(t, st !== "working" && st !== "shell" && s.asks ? "blocked" : st))
-        .child(div().max_w(200).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(s.title || p.name || p.title || p.terminal))
-        .child(div().flex_none().text_size(11).text_color(kindColor(t, k)).child(cacheText(k, r)))
-        .when(!jump, xSlot(closeOn(id, on), closeX(`cp-ax-${p.pane}`, p, "agent")));
+        .child(div().max_w(agentTitleW).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(s.title || p.name || p.title || p.terminal))
+        // the dot says it works; the timer only when the cache is about to expire (the bar and the
+        // left column show it otherwise)
+        .when(k === "warning", (el) => el.child(div().flex_none().text_size(11).text_color(kindColor(t, k)).child(cacheText(k, r))))
+        .when(!jump, xSlot(p, "agent", on, `cp-ax-${p.pane}`));
     };
     // a terminal tab; the drawer's one focuses the drawer
     const openShell = (p) => showShell(tab.id, p.terminal);
-    const names = shellNames(tp.shells, procs);
-    const pinMark = (el) => el.opacity(drawerKeys ? 1 : 0.6).when(drawerKeys, (e) => e.border_color(t.accent)).tooltip(`Pinned under the agent: its number focuses it there`).child(div().flex_none().text_size(11).text_color(drawerKeys ? t.accent : t.dim).child("⇣"));
+    const names = namesFor(tp, procs);   // the same names as the tree and the drawer
     const ff = focused()?.terminal;
     const curTerm = ff !== drawer && tp.shells.some((p) => p.terminal === ff) ? ff : sideOpen() ? shownShell : null;
     // a crowded terminals lane: tabs not current show a short name (the + and ⇥ never move)
@@ -3075,14 +3449,14 @@ export default class PqMultiplexer extends View {
     const shellTab = (p, i) => {
       const on = p.terminal === curTerm;
       const id = `cp-st-${p.pane}`;
-      return shrinkable(tabEl(id, on, t.accent, "terminals"), on).tooltip(p.terminal === drawer ? "Pinned under the agent (⌃` hides it)" : p.cwd || p.title)
+      return shrinkable(tabEl(id, on, t.accent, "terminals"), on).tooltip(p.cwd || p.title)
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "terminal", terminal: p.terminal, pane: p.pane }, 20); })
         .on_click(() => openShell(p))
         .when(true, num(i))
-        .when(p.terminal === drawer, pinMark)
         .child(div().text_size(11).text_color(t.dim).child("❯"))
         .child(div().min_w(24).flex_shrink(1).max_w(nameW(on)).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(names[p.pane]))
-        .when(closeOn(id, on), (el) => el.child(closeX(`cp-sx-${p.pane}`, p, "terminal")));
+        .when(Boolean(runningCmd(p)), (el) => el.child(div().min_w(0).flex_shrink(1).max_w(120).truncate().text_size(11).text_color(t.dim).child(runningCmd(p))))
+        .when(true, xSlot(p, "terminal", on, `cp-sx-${p.pane}`));
     };
     // a process (a script, setup, merge): running with its ports, or how it ended
     const procTab = (p, i) => {
@@ -3095,17 +3469,16 @@ export default class PqMultiplexer extends View {
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "terminal", terminal: p.terminal, pane: p.pane }, 20); })
         .on_click(() => openShell(p))
         .when(true, num(i))
-        .when(p.terminal === drawer, pinMark)
         .child(div().text_size(11).text_color(col).child(mk.slice(0, 1)))
         .child(div().min_w(24).flex_shrink(1).max_w(nameW(on)).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(e.name))
         .when(Boolean(ports), (el) => el.child(div().text_size(11).text_color(t.dim).child(ports)))
-        .when(closeOn(id, on), (el) => el.child(closeX(`cp-px-${p.pane}`, p, "process")));
+        .when(true, xSlot(p, "process", on, `cp-px-${p.pane}`));
     };
     const noAgentHere = !agentFolderOk(tp.all[tp.all.length - 1]?.cwd);
     const plus = (kind) => h_flex().id(`cp-new-${kind}`).h(26).px(8).flex_none().items_center().rounded(6).cursor_pointer()
       .text_size(12).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .when(kind === "agent" && noAgentHere, (el) => el.opacity(0.4))
-      .tooltip(kind === "agent" ? (noAgentHere ? "Not a project folder: agents start only in a project" : "New Claude agent in this workstream") : "New terminal in this workstream")
+      .tooltip(kind === "agent" ? (noAgentHere ? "Not a project folder: agents start only in a project" : "New Claude agent in this workstream") : isDetachedScope(tp) ? "New detached terminal in this workstream" : "New terminal for the shown agent")
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(() => newPane(kind)).child(kind === "agent" ? "+ agent" : "+ shell");
 
@@ -3166,7 +3539,8 @@ export default class PqMultiplexer extends View {
         .on_click(() => { setShared("pqmux.waitcard", true); setWatch(act.a.address, false); selectChild(childFor("agent", tp, { agent: act.a.address })); })
         .child(tier >= 1 ? "Card" : "▤") : null;
     // terminals in their order (cmd-N follows it): processes show their state, the drawer's is marked
-    const termTabs = tp.shells.map((p, i) => (procs[p.pane] ? procTab(p, i) : shellTab(p, i)));
+    const colShells = tp.shells.filter((p) => p.terminal !== drawer);   // the drawer's shows only there
+    const termTabs = colShells.map((p, i) => (procs[p.pane] ? procTab(p, i) : shellTab(p, i)));
     const sizeWatch = (el) => el.on_size_change((size, cx) => {
       const w = Math.round(size.width / (settings().zoom || 1));
       if (Math.abs(w - (this.barW || 0)) >= 4) { this.barW = w; cx.notify(); }
@@ -3179,22 +3553,42 @@ export default class PqMultiplexer extends View {
       const hide = div().id("cp-side-hide").flex_none().px(6).rounded(5).text_size(12).text_color(t.dim).cursor_pointer()
         .hover((st) => st.bg(t.hover).text_color(t.foreground)).tooltip("Hide the terminals column (⌘\\)")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(() => toggleSide()).child("⇥");
+      // whose terminals these are, always named: the shown agent's, or the workstream's detached ones;
+      // a two-way switch [Agent | Detached n] picks which
+      const det = isDetachedScope(tp);
+      const ownerA = det ? null : tp.agents.find((p) => p.pane === tp.scope);
+      const ownerName = ownerA ? (sessionsNow()[ownerA.terminal]?.title || ownerA.name || ownerA.title || ownerA.terminal) : (shared("pqmux.ws")?.name || "");
+      const segBtn = (id, label, on, fn, tip) => div().id(id).flex_none().px(7).h(20).flex().items_center().rounded(5).text_size(11.5).cursor_pointer()
+        .when(on, (el) => el.bg(t.selected).text_color(t.foreground)).when(!on, (el) => el.text_color(t.dim).hover((st) => st.bg(t.hover).text_color(t.foreground)))
+        .tooltip(tip).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(fn).child(label);
+      const scopeSwitch = tab && tp.agents.length
+        ? h_flex().flex_none().p(2).gap(2).rounded(7).bg(t.raised)
+          .child(segBtn("cp-scope-a", "Agent", !det, () => setScope(tab.id, false), "The shown agent's own terminals"))
+          .child(segBtn("cp-scope-d", `Detached ${tp.detached.length}`, det, () => setScope(tab.id, true), "Terminals of this workstream that belong to no agent")) : null;
       return laneRow("cp-sidebar", "terminals", [
-        laneLabel("Terminals", "terminals", "This workstream's terminals and processes. With one focused: ⌘1-9 pick, ⇧⌘[ ] step, ⌥⇧⌘← → move, ⌘T new, ⌘W close"),
+        laneLabel(det ? "Detached" : "Terminals", "terminals", det
+          ? "Terminals of this workstream that belong to no agent. With one focused: ⌘1-9 pick, ⇧⌘[ ] step, ⌘T new, ⌘W close"
+          : `Terminals of the agent "${ownerName}". With one focused: ⌘1-9 pick, ⇧⌘[ ] step, ⌥⇧⌘← → move, ⌘T new, ⌘W close`),
         h_flex().id("cp-ttabs").flex_1().min_w(0).gap(6).items_center().overflow_hidden().children(tab ? termTabs : []),
-        ...(tab && tp.shells.length ? [plus("terminal")] : []), hide]);
+        ...(tab && colShells.length ? [plus("terminal")] : []), ...(scopeSwitch ? [scopeSwitch] : []), hide]);
     }
     if (lane === "agents") {
-      const sideTerms = !sideOpen() && tp.shells.length
+      const nCol = tp.shells.filter((p) => p.terminal !== drawer).length;   // the shown scope's column   // what ⌘\\ will show
+      // the column hidden: always a way back, with what it holds
+      const sideTerms = !sideOpen() && tab
         ? div().id("cp-side-show").flex_none().px(8).h(24).flex().items_center().rounded(6).border_1().border_color(t.border)
           .text_size(12).text_color(t.muted).cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground))
           .tooltip("Show the terminals column (⌘\\)").on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => openSide()).child(`⇤ ${tp.shells.length} terminal${tp.shells.length > 1 ? "s" : ""}`) : null;
+          .on_click(() => { if (!nCol && tp.detached.length && !isDetachedScope(tp)) setScope(tab.id, true); openSide(); })
+          .child(isDetachedScope(tp) ? `⇤ detached ${nCol || ""}`.trim()
+            : nCol ? `⇤ terminals ${nCol}` : tp.detached.length ? `⇤ detached ${tp.detached.length}` : "⇤ terminals") : null;
       if (!tp.all.length) {
         const ws = shared("pqmux.ws");
         return h_flex().size_full().px(10).gap(8).items_center().text_size(12).text_color(t.dim)
           .children(!ws ? [div().child("Pick a project and a workstream on the left")]
-            : [div().font_medium().text_color(t.muted).child(`${base(ws.root)} · ${ws.name}`), div().child(ws.branch || ""), div().flex_1().min_w(0).truncate().child(ws.task || "")]);
+            : [div().font_medium().text_color(t.muted).child(`${base(ws.root)} · ${ws.name}`), div().child(ws.branch || ""), div().flex_1().min_w(0).truncate().child(ws.task || ""),
+              div().flex_none().child(unopenedWs(tab) ? "no agent here yet" : ""),
+              ...(unopenedWs(tab) ? [linkBtn(t, "cp-uw-plus", "+ agent", `A new Claude agent in ${ws.name}`, () => launchIn(ws, "agent"), 12)] : [])]);
       }
       return laneRow("cp-agentbar", "agents", [
         laneLabel("Agents", "agents", "This workstream's Claude sessions. With one focused: ⌘1-9 pick, ⇧⌘[ ] step, ⌥⇧⌘← → move, ⌘T new, ⌘W close"),
@@ -3224,21 +3618,22 @@ export default class PqMultiplexer extends View {
     const e = procs[p.pane];
     const [mk, col] = e ? procState(t, e) : ["❯", t.dim];
     const lit = focused()?.terminal === d;
-    const n = tp.shells.indexOf(p) + 1;
+    const folded = drawerCollapsed(tp);
     const link = (id, label, tip, fn) => div().id(id).flex_none().px(6).rounded(5).text_size(11.5).text_color(t.muted).cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(fn).child(label);
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => { cx.stop_propagation(); fn(); }).child(label);
     return v_flex().size_full()
       .child(div().flex_none().h(2).bg(lit ? t.accent : "#00000000"))
-      .child(h_flex().flex_1().px(10).gap(7).items_center().text_size(11.5)
-        .on_click(() => run("pane.focus", { terminal: d }))
+      .child(h_flex().id("cp-drawerbar").flex_1().px(10).gap(7).items_center().text_size(11.5)
+        .tooltip(`${e ? e.cmd : p.title || p.cwd}\nRight-click: move to the column, close…`)
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "terminal", terminal: p.terminal, pane: p.pane }, 20); })
+        .on_click(() => (folded ? toggleDrawer() : focusTerm(d)))
         .child(div().flex_none().text_size(10.5).font_medium().text_color(lit ? t.accent : t.dim).child("PINNED"))
         .child(div().flex_none().text_color(col).child(mk))
-        .child(div().flex_none().text_color(t.foreground).child(shellNames(tp.shells, procs)[p.pane]))
-        .when(n <= 9 && sideOpen(), (el) => el.child(div().flex_none().text_color(t.dim).child(`· ⌘${n} in Terminals`)))
+        .child(div().flex_none().max_w(200).truncate().text_color(t.foreground).child(namesFor(tp, procs)[p.pane]))
+        .when(Boolean(runningCmd(p)), (el) => el.child(div().min_w(0).flex_shrink(1).max_w(260).truncate().text_color(t.dim).child(runningCmd(p))))
         .child(div().flex_1())
-        .child(link("cp-dr-send", "↩ to agent", "Paste its selection, else its last lines, into the agent's prompt (⌥⌘↩)", () => sendTerminalToAgent(d)))
-        .child(link("cp-dr-col", sideOpen() ? "⇥ to column" : "⇥ show in column", "Show it in the terminals column instead", () => { setIn("pqmux.drawer", tab.id, { addr: d, open: false }); openSide(); showShell(tab.id, d); }))
-        .child(link("cp-dr-x", "▾ hide", "Hide the drawer (⌃`); the terminal keeps running", () => toggleDrawer())));
+        .child(link("cp-dr-send", "⌥⌘↩ send to agent", "Paste its selection, else its last lines, into the agent's prompt (not sent)", () => sendTerminalToAgent(d)))
+        .child(link("cp-dr-x", folded ? "▸ show" : "▾ hide", folded ? "Show the pinned terminal (⌃`)" : "Fold it to this bar (⌃`); it stays pinned and keeps running", () => toggleDrawer())));
   }
 }
