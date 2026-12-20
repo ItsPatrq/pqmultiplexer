@@ -24,10 +24,12 @@ Left to right, no title bar (traffic lights at 12,16), dark glass theme `pqglass
    expire; "+ agent" / "remove" on hover); the task; a stage badge (new / active / review /
    merged) with branch (left out when it is the name) and ±dirty ↑ahead ↓behind; under it a tree
    of everything running there, every label after a fixed 14 px status slot: each Claude session
-   (title; cache time only near expiry), then shells, then processes (▶ green / ✓ grey / ✗ red with
-   "exit N"; "pinned" on the drawer's), in the lanes' order; the row with the keyboard is filled; a
+   (title; cache time only near expiry) with its own terminals nested under it, then a DETACHED
+   group (terminals of no agent): shells, then processes (▶ green / ✓ grey / ✗ red with
+   "exit N"; "pinned" on a drawer's), each listed once; the row with the keyboard is filled; a
    click shows it. Below: **Ended sessions**, every past Claude session of the project (title,
-   workstream, prompts, cost, age; resume / delete / log on hover).
+   workstream, prompts, cost, age; resume / delete / log on hover). A click opens the
+   conversation in a dialog (its readable log, start and end of a long one) with Resume.
 3. **Work column** (`#1c1c1fc2`):
    - a 38 px view bar (`sessions`): segmented views *Overview · Work n · Review · Changes · Files*
      (Work's count turns into an orange "!n" pill while an agent there needs you), then the shown
