@@ -93,13 +93,16 @@ sessions and how to search them to the session's context; elsewhere it prints no
   included). Click a line to comment; "Send N comments to agent" types them all as one message into
   the workstream's agent (`hc send`). Also: ask a fresh agent to review (read-only prompt), merge
   into the base in a terminal, push and open a PR.
-- **Work** view: the workstream's agents and terminals in one strip (agents first, then
-  terminals, then processes), shown in every view and also listed under the workstream in the
-  middle column; click one to show it. Nothing reorders by activity. A terminal can sit in the **drawer** under
-  the view (⌃`), so a dev server or test run stays visible beside the agent; with nothing to pin,
-  ⌃` opens a fresh shell there for a quick command. **Processes** (scripts run from Overview, the
-  setup install, merge, push + PR) keep their tab when they end: ▶ running with the ports they
-  listen on, ✓ done or ✗ with the exit code; more than two fold into one chip.
+- **Work** view: Claude sessions on the left, terminals in a column on the right, each with its own
+  tab lane (AGENTS over the session, TERMINALS at the top of the column; the lane with the keyboard
+  is lit and its tabs are numbered for ⌘1-⌘9). A terminal can also be pinned under the agent in the
+  **drawer** (⌃`, or "Pin under the agent" on its right-click menu), so a dev server or test run
+  stays in view; with nothing to pin, ⌃` opens a fresh shell there. ⌘\\ hides or shows the
+  terminals column. Terminals belong to the workstream, not to a Claude session. Tabs never reorder
+  by themselves: move one with ⌥⇧⌘← / → or its right-click menu. Everything running is also listed
+  under its workstream in the middle column. **Processes** (scripts run from Overview, the setup
+  install, merge, push + PR) keep their tab when they end: ▶ running with the ports they listen on,
+  ✓ done or ✗ with the exit code.
 - **Needs you** (top of Projects): agents waiting for permission, asking a question (their last
   message ends with "?" or uses AskUserQuestion), finished, or idle with the cache about to expire.
   cmd-j jumps to the first. The Dock badge counts the first two kinds. An idle agent with 20k+
@@ -108,16 +111,19 @@ sessions and how to search them to the session's context; elsewhere it prints no
 
   | Keys | Does |
   |---|---|
-  | ⌘1-⌘9 | workstream N of the shown project (numbers shown on the rows) |
+  | ⌘1-⌘9 | tab N of the lane with the keyboard (an agent focused: agents; a terminal: terminals) |
+  | ⌥⌘1-⌥⌘9 | workstream N of the shown project (numbers shown on the rows) |
   | ⌃1-⌃9 | project N in the Projects list |
   | ⌘] / ⌘[ | next / previous workstream |
   | ⌥⌘] / ⌥⌘[ | next / previous project |
-  | ⇧⌘] / ⇧⌘[, ⌃Tab / ⌃⇧Tab | next / previous agent or terminal tab in the shown view |
-  | ⌘E | between the view and the drawer (no drawer: between agent and terminal) |
-  | ⌃` | open / close the drawer: a terminal under the view |
+  | ⇧⌘] / ⇧⌘[, ⌃Tab / ⌃⇧Tab | next / previous tab in the lane |
+  | ⌥⇧⌘→ / ⌥⇧⌘← | move the tab right / left in its lane (the order is yours; nothing else moves it) |
+  | ⌘E | keyboard to the next of: agent, terminals column, drawer |
+  | ⌃` | open / close the drawer: a terminal pinned under the agent |
+  | ⌘\\ | show / hide the terminals column |
   | ⇧⌘O / A / T / R / G / E | Overview, Work on an agent, Work on a terminal, Review, Changes (git), Files |
-  | ⌘T | new agent or terminal, matching the shown view |
-  | ⌘W | close the shown agent or terminal tab (not the workstream; ⇧⌘W closes a pane as before) |
+  | ⌘T | new agent or terminal, in the lane with the keyboard |
+  | ⌘W | close the tab with the keyboard, whatever it is (agent, terminal, drawer); not the workstream |
   | ⌘P, then ⌘1-⌘9 | Go to…: type to filter tabs; ⌘N jumps to the Nth tab listed |
   | ⌘J | jump to the agent that needs you |
   | ⌘F | on an agent: Claude's transcript search (type, Enter; Esc to leave); on a plain terminal: Herdr's Find |

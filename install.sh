@@ -110,14 +110,19 @@ for sec, key, cmd, default in (("global", "cmd-j", "pqmultiplexer.next", None),
         print(f"skip   {key} (yours: {s[key]}); bind another key to {cmd}")
     else:
         s[key] = cmd; print(f"added  {key} -> {cmd}")
-added, kept = [], []
+added, updated, kept = [], [], []
+ours = lambda v: isinstance(v, str) and v.split(".")[0] in ("pqmultiplexer", "pq-picker")
 for name, want in json.load(open(src)).items():   # layout:pqmultiplexer, mod:pq-picker
     sec = d.setdefault(name, {})
     for k in want:
         if k not in sec: sec[k] = want[k]; added.append(k)
-        elif sec[k] != want[k]: kept.append(f"{name} {k}")
+        elif sec[k] == want[k]: pass
+        elif ours(sec[k]): sec[k] = want[k]; updated.append(k)   # an older binding of ours: the new one
+        else: kept.append(f"{name} {k}")
+    for k in [k for k, v in sec.items() if ours(v) and k not in want and v not in want.values()]:
+        del sec[k]; updated.append(f"-{k}")   # a binding of ours that is gone
 json.dump(d, open(p, "w"), indent=2)
-print(f"added  {len(added)} layout / picker keys" + (f"; kept yours for {', '.join(kept)}" if kept else ""))
+print(f"added  {len(added)}, updated {len(updated)} layout / picker keys" + (f"; kept yours for {', '.join(kept)}" if kept else ""))
 PY
 
 if ((claude)); then
@@ -144,6 +149,8 @@ add("PreCompact", 'python3 "$HOME/.local/bin/pqmux-history" handoff 2>/dev/null 
 # state hooks: which Claude process holds which conversation, and when it waits (the panel reacts at once)
 for ev in ("UserPromptSubmit", "Notification", "Stop"):
     add(ev, 'python3 "$HOME/.local/bin/pqmux-history" state 2>/dev/null || true')
+# a question (AskUserQuestion) apart from a permission prompt: both notify "needs your permission"
+add("PreToolUse", 'python3 "$HOME/.local/bin/pqmux-history" state 2>/dev/null || true', "AskUserQuestion")
 json.dump(d, open(p, "w"), indent=2)
 print(f"added  hooks in {p} (backup beside it)")
 PY

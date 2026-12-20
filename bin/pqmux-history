@@ -153,10 +153,17 @@ def record_state(payload):
     ev = payload.get("hook_event_name") or ""
     msg = payload.get("message") or ""
     state = {"SessionStart": "idle", "UserPromptSubmit": "working", "Stop": "done", "SessionEnd": "ended"}.get(ev)
+    if ev == "PreToolUse":  # matcher AskUserQuestion: a question, not a permission prompt
+        state = "question"
+    STATE.mkdir(parents=True, exist_ok=True)
     if ev == "Notification":
         nt = payload.get("notification_type") or ""
         state = "permission" if ("permission" in nt or "permission" in msg.lower()) else "waiting"
-    STATE.mkdir(parents=True, exist_ok=True)
+        try:  # Claude announces a question as "needs your permission" too: keep the question
+            if json.loads((STATE / f"{sid}.json").read_text()).get("state") == "question":
+                state = "question"
+        except (OSError, ValueError):
+            pass
     now = time.time()
     rec = {"session": sid, "pid": claude_pid(), "event": ev, "state": state, "at": now,
            "cwd": payload.get("cwd"), "transcript": payload.get("transcript_path"),
