@@ -36,7 +36,7 @@ Left to right, no title bar (traffic lights at 12,16), dark glass theme `pqglass
    - below it a `split` row. The `main` column: `agenttabs` (38 px, the AGENTS lane: numbered
      agent tabs with status, title, cache, × on the current or hovered one; + agent; a
      "⇤ n terminals" chip when the terminals column is hidden), the view stack, `drawerbar` (28 px:
-     PINNED, the process state and name, "⌘N in Terminals", "⇥ to column", "⌄ hide ⌃`") and the
+     PINNED, the process state and name, "⌘N in Terminals", "↩ to agent", "⇥ to column", "▾ hide") and the
      drawer (a pinned terminal, both hidden until ⌃`, and outside Work). The `side` column (620 px,
      ⌘\\ hides it): `sidetabs` (38 px, the TERMINALS lane: numbered shell and process tabs that
      shrink to fit, ⇣ on the pinned one; + shell, ⇥ hide) over `sidestack` (the chosen terminal, or

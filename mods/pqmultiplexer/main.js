@@ -7,7 +7,7 @@
 // them as shared("pqmux.sessions"); the other panels read that.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextView } from "gpui-base";
-import { agents, checking, closeOverlay, exec, readTextFile, watchFolder, focused, home, layout, nextCommand, notify, openOverlay, panes, props, run, setBadge, setShared as hostSetShared, settings, shared as hostShared, spaces, terminals, theme, window } from "herdr";
+import { agents, checking, closeOverlay, exec, readTextFile, watchFolder, focused, home, layout, nextCommand, notify, openOverlay, panes, props, run, setBadge, setShared as hostSetShared, settings, shared as hostShared, spaces, terminalRows, terminals, theme, window } from "herdr";
 
 // Read-your-writes for the small keys the view is decided from: Herdr's copy of a value set here
 // may land a moment later, so a read returns this copy's own write until Herdr's copy shows it, for
@@ -1045,6 +1045,81 @@ async function sendToAgent(ws, text, startIfNone = true) {
   return true;
 }
 
+// A terminal's text for the agent: its selection, else its last lines (trailing blanks dropped).
+// null without an attached view (a terminal not on screen).
+const SEND_LINES = 60;
+function terminalText(addr) {
+  // screen rows; a row that wraps onto the next joins it (one line of output, not two)
+  const rowsOf = (from, count) => {
+    const out = [];
+    let carry = null;
+    for (let at = from; at < from + count; at += 128) {
+      const r = terminalRows(addr, at, Math.min(128, from + count - at));
+      if (!r) return null;
+      for (const row of r.rows) {
+        const text = row.cells.map((c) => c.text || " ").join("");
+        if (row.wrapped) { carry = (carry || "") + text; continue; }
+        out.push(((carry || "") + text).replace(/\s+$/, ""));
+        carry = null;
+      }
+    }
+    if (carry != null) out.push(carry.replace(/\s+$/, ""));
+    return out;
+  };
+  const sel = terminals().find((x) => x.address === addr)?.selection;
+  if (sel) {
+    let [a, b] = [sel.start, sel.end];
+    if (b.row < a.row || (b.row === a.row && b.col < a.col)) [a, b] = [b, a];
+    // cut the selection's first and last screen rows at its columns, then join wrapped rows
+    const parts = [];
+    for (let at = a.row; at <= b.row; at += 128) {
+      const r = terminalRows(addr, at, Math.min(128, b.row - at + 1));
+      if (!r) return null;
+      r.rows.forEach((row, k) => {
+        let text = row.cells.map((c) => c.text || " ").join("");
+        const n = at + k;
+        if (n === b.row) text = text.slice(0, b.col + 1);
+        if (n === a.row) text = text.slice(a.col);
+        parts.push(row.wrapped && n !== b.row ? text : text.replace(/\s+$/, "") + "\n");
+      });
+    }
+    return { text: parts.join("").trim(), what: "selection" };
+  }
+  const total = terminalRows(addr, 0, 0)?.total;
+  if (total == null) return null;
+  const want = Math.min(total, SEND_LINES + 40);   // a margin for the blank rows under the prompt
+  const lines = rowsOf(total - want, want);
+  if (!lines) return null;
+  // the shell's prompt waiting under the output isn't output: drop blank rows and a prompt line
+  // (powerline glyphs, or ending in $ % # ❯ >)
+  const prompt = (l) => /[\uE0A0-\uE0D4]/.test(l) || /[$%#❯>]\s*$/.test(l);
+  while (lines.length && (!lines[lines.length - 1].trim() || prompt(lines[lines.length - 1]))) lines.pop();
+  const last = lines.slice(-SEND_LINES);
+  return { text: last.join("\n"), what: `last ${last.length} lines` };
+}
+// Terminal → agent, like Cursor's "Add to chat": the terminal's selection (else its last lines),
+// with a header naming it, pasted into the shown agent's prompt as a draft (not sent: the
+// person adds the question). The clipboard carries it, so it holds the text afterwards.
+async function sendTerminalToAgent(addr) {
+  const mp = panes().find((p) => p.terminal === addr);
+  const tab = mp ? spaces().flatMap((sp) => sp.tabs).find((x) => x.id === mp.tab) : shownTab();
+  const tp = tab ? tabPanes(tab.id) : NO_PANES;
+  const agent = tab ? agentFor(tab.id, tp) : null;
+  if (!agent) { notify({ title: "No agent here", body: "Start an agent in this workstream first.", level: "warning" }); return; }
+  const got = terminalText(addr);
+  if (!got) { notify({ title: "Nothing to send", body: "Show the terminal first: only a terminal on screen can be read.", level: "warning" }); return; }
+  if (!got.text.trim()) { notify({ title: "Nothing to send", body: "The terminal is empty.", level: "warning" }); return; }
+  const name = shellNames(tp.shells, shared("pqmux.procs") || {})[mp?.pane] || "terminal";
+  const fence = "`".repeat(3);
+  const body = `Output of the "${name}" terminal (${got.what}):\n${fence}\n${got.text}\n${fence}\n`;
+  try { await exec("/bin/sh", ["-c", 'printf %s "$1" | pbcopy', "_", body]); } catch (e) { return; }
+  if (wantedView() !== "agent") { setShared("pqmux.view", "agent"); remember("agent"); }
+  showAgent(tab.id, agent);
+  run("pane.focus", { terminal: agent });
+  run("terminal.paste", {});
+  notify({ title: "Added to the agent's prompt", body: `${name}: ${got.what}. Add your question and press Enter.`, timeout: 3000 });
+}
+
 // ---------------------------------------------------------------- attention queue
 // live agents that need the person, most urgent first: permission prompts, questions, finished
 // turns, then idle agents whose prompt cache is about to expire
@@ -1216,6 +1291,14 @@ function keyCommand(c) {
   if (c === "side") { toggleSide(); return; }
   if (c === "view-work") { showView(workView()); return; }
   if (c === "view-toggle") { cycleFocus(); return; }
+  if (c === "send-to-agent") {
+    const { tab, tp } = shownTabPanes();
+    const f = focused()?.terminal;
+    const addr = tp.shells.some((p) => p.terminal === f) ? f : tab ? drawerFor(tab.id, tp) || terminalBlock() : null;
+    if (addr && tp.shells.some((p) => p.terminal === addr)) sendTerminalToAgent(addr);
+    else notify({ title: "No terminal to send", body: "Focus a terminal of this workstream, then ⌥⌘↩.", level: "warning" });
+    return;
+  }
   // cmd-t: a new tab in the lane that has the keyboard
   if (c === "new") { const tab = shownTab(); const lane = tab ? laneOf(tabPanes(tab.id)) : "agents"; newPane(lane === "terminals" ? "terminal" : "agent"); return; }
 }
@@ -1373,6 +1456,7 @@ function terminalItems(addr, paneId) {
     ] : []),
     ...(cwd ? [{ label: "Copy folder path", icon: "folder", run: () => copyText(cwd) }] : []),
     ...(mp && !ag ? [
+      { label: "Send to the agent  ⌥⌘↩", icon: "file-text", run: () => sendTerminalToAgent(addr) },
       { label: "Show in the terminals column", icon: "terminal", run: () => { setIn("pqmux.drawer", mp.tab, { addr, open: false }); showShell(mp.tab, addr); } },
       { label: "Pin under the agent", icon: "terminal", run: () => pinDrawer(mp.tab, addr) },
     ] : []),
@@ -3153,6 +3237,7 @@ export default class PqMultiplexer extends View {
         .child(div().flex_none().text_color(t.foreground).child(shellNames(tp.shells, procs)[p.pane]))
         .when(n <= 9 && sideOpen(), (el) => el.child(div().flex_none().text_color(t.dim).child(`· ⌘${n} in Terminals`)))
         .child(div().flex_1())
+        .child(link("cp-dr-send", "↩ to agent", "Paste its selection, else its last lines, into the agent's prompt (⌥⌘↩)", () => sendTerminalToAgent(d)))
         .child(link("cp-dr-col", sideOpen() ? "⇥ to column" : "⇥ show in column", "Show it in the terminals column instead", () => { setIn("pqmux.drawer", tab.id, { addr: d, open: false }); openSide(); showShell(tab.id, d); }))
         .child(link("cp-dr-x", "▾ hide", "Hide the drawer (⌃`); the terminal keeps running", () => toggleDrawer())));
   }

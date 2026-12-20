@@ -98,7 +98,9 @@ sessions and how to search them to the session's context; elsewhere it prints no
   is lit and its tabs are numbered for ⌘1-⌘9). A terminal can also be pinned under the agent in the
   **drawer** (⌃`, or "Pin under the agent" on its right-click menu), so a dev server or test run
   stays in view; with nothing to pin, ⌃` opens a fresh shell there. ⌘\\ hides or shows the
-  terminals column. Terminals belong to the workstream, not to a Claude session. Tabs never reorder
+  terminals column. Terminals belong to the workstream, not to a Claude session; to show the
+  agent what one printed, **Send to the agent** (⌥⌘↩, the tab menu or "↩ to agent" on the drawer)
+  pastes its selection, or its last 60 lines, into the agent's prompt, unsent. Tabs never reorder
   by themselves: move one with ⌥⇧⌘← / → or its right-click menu. Everything running is also listed
   under its workstream in the middle column. **Processes** (scripts run from Overview, the setup
   install, merge, push + PR) keep their tab when they end: ▶ running with the ports they listen on,
@@ -121,6 +123,7 @@ sessions and how to search them to the session's context; elsewhere it prints no
   | ⌘E | keyboard to the next of: agent, terminals column, drawer |
   | ⌃` | open / close the drawer: a terminal pinned under the agent |
   | ⌘\\ | show / hide the terminals column |
+  | ⌥⌘↩ | send the focused terminal (else the pinned one, else the column's) to the agent: its selection, else its last 60 lines, pasted into the agent's prompt as a draft for your question |
   | ⇧⌘O / A / T / R / G / E | Overview, Work on an agent, Work on a terminal, Review, Changes (git), Files |
   | ⌘T | new agent or terminal, in the lane with the keyboard |
   | ⌘W | close the tab with the keyboard, whatever it is (agent, terminal, drawer); not the workstream |
