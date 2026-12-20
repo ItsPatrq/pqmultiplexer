@@ -43,6 +43,7 @@
     "cmd-shift-e": "pqmultiplexer.view-files",
     "cmd-e": "pqmultiplexer.view-toggle",
     "ctrl-`": "pqmultiplexer.drawer",
+    "cmd-alt-enter": "pqmultiplexer.send-to-agent",
     "cmd-\\": "pqmultiplexer.side",
     "cmd-t": "pqmultiplexer.new",
     "cmd-w": "pqmultiplexer.close",
