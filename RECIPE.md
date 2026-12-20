@@ -20,15 +20,18 @@ Left to right, no title bar (traffic lights at 12,16), dark glass theme `pqglass
      cache time or age; the path and "N sessions"; and a cache line ("cache 41m · until 00:41",
      "cache expired 2d ago", "working · cache refreshing").
 2. **Workstreams column** (560 px, `#19191db0`): "Workstreams <project>" heading with "+".
-   One row per worktree (main first): status mark, name, "+ agent", cache time; the task; a
-   stage badge (new / active / review / merged) with branch and ±dirty ↑ahead ↓behind; under it
-   one line per live Claude session with its cache text. Below: **History**, every past Claude
-   session of the project (title, workstream, prompts, cost, age, resume / log).
+   One row per worktree (main first): status mark, name, cache time ("+ agent" / "remove" on
+   hover); the task; a stage badge (new / active / review / merged) with branch and ±dirty
+   ↑ahead ↓behind; under it a tree of everything running there: each Claude session (title, cache
+   time), then each terminal or process (▶ / ✓ / ✗, ▾ for the drawer's), in the order they first
+   appeared; a click shows it. Below: **History**, every past Claude session of the project
+   (title, workstream, prompts, cost, age; resume / delete / log on hover).
 3. **Work column** (`#1c1c1fc2`):
    - a 72 px strip, two rows: segmented views *Overview · Work n · Review · Changes · Files*, a
      44 px cache bar with short text, a "VS Code ↗" button; second row: in Work, the workstream's
      agents, terminals and processes in one row (title, cache or exit state and ports, ×,
-     + agent, + terminal), else the workstream's name, branch and task.
+     + agent, + terminal) in every view (a click goes to Work), the workstream's name, branch and
+     task when nothing runs. Tabs and open projects keep the order they first appeared in.
    - a drawer under the stack (hidden until ⌃`): one pinned terminal of the workstream.
    - a stack showing the chosen view. Overview: name, branch, path, task, ports, buttons
      (Start Claude, Open terminal, Review, Set up, VS Code), the newest handoff note, discovered

@@ -94,7 +94,8 @@ sessions and how to search them to the session's context; elsewhere it prints no
   the workstream's agent (`hc send`). Also: ask a fresh agent to review (read-only prompt), merge
   into the base in a terminal, push and open a PR.
 - **Work** view: the workstream's agents and terminals in one strip (agents first, then
-  terminals, then processes); click one to show it. A terminal can sit in the **drawer** under
+  terminals, then processes), shown in every view and also listed under the workstream in the
+  middle column; click one to show it. Nothing reorders by activity. A terminal can sit in the **drawer** under
   the view (⌃`), so a dev server or test run stays visible beside the agent; with nothing to pin,
   ⌃` opens a fresh shell there for a quick command. **Processes** (scripts run from Overview, the
   setup install, merge, push + PR) keep their tab when they end: ▶ running with the ports they

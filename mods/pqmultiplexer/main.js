@@ -13,7 +13,7 @@ import { agents, checking, closeOverlay, exec, readTextFile, watchFolder, focuse
 // may land a moment later, so a read returns this copy's own write until Herdr's copy shows it, for
 // up to 1 s. If Herdr's copy changes to anything else (another panel wrote it), that wins.
 const OWN = new Set(["pqmux.view", "pqmux.agentsel", "pqmux.term", "pqmux.watch", "pqmux.waitcard", "pqmux.expect",
-  "pqmux.focusing", "pqmux.project", "pqmux.agentlike"]);
+  "pqmux.focusing", "pqmux.project", "pqmux.agentlike", "pqmux.order"]);
 const recent = new Map();   // key -> {value, json, before (Herdr's copy then, as JSON), at}
 function shared(key) {
   const w = recent.get(key);
@@ -75,6 +75,20 @@ async function hcSend(addr, text) {
 const knownRoots = (fallback = []) => shared("pqmux.roots") || fallback;
 // shared map key[id] = val
 function setIn(key, id, val) { setShared(key, { ...(shared(key) || {}), [id]: val }); }
+// Lists that keep the order their items first showed up in: a new item goes last and nothing moves
+// because of activity or focus. Herdr's own order can change, and a list that re-sorts by status
+// moves rows (and their ⌘/⌃ numbers) while you reach for them. pqmux.order {key: [id]}, append-only:
+// "projects" keeps closed projects' places; syncPass drops panes that are gone from the other keys.
+// list sorted by when each item (idOf) first showed up under key
+function keepOrder(key, list, idOf) {
+  const all = shared("pqmux.order") || {};
+  let order = all[key] || [];
+  const seen = new Set(order);
+  const add = list.map(idOf).filter((x) => !seen.has(x));
+  if (add.length) { order = [...order, ...add]; setShared("pqmux.order", { ...all, [key]: order }); }
+  const pos = new Map(order.map((x, i) => [x, i]));
+  return list.sort((a, b) => pos.get(idOf(a)) - pos.get(idOf(b)));
+}
 
 // ---------------------------------------------------------------- model helpers
 // During one syncView pass (10 a second) panes and live sessions are read once: it asks for them
@@ -379,6 +393,10 @@ const iconBtn = (t, id, tip, glyph, fn) => div().id(id).flex_none().px(6).py(2).
   .on_click(fn).child(glyph);
 
 // a small text link on a row ("resume", "+ agent"); its click doesn't reach the row
+// a shell's label: its name, else its title unless that is only the prompt's user@host, else its folder
+const shellLabel = (p) => p.name || (p.title && !/^[\w.-]+@[\w.-]+/.test(p.title) ? p.title : base(p.cwd) || p.terminal);
+// a process tab's mark: running, done, or failed with its exit code
+const procState = (t, e) => (e.exit == null ? ["▶", t.working] : e.exit === 0 ? ["✓", t.done] : [`✗ ${e.exit}`, t.blocked]);
 const linkBtn = (t, id, label, tip, fn, size = 11.5) => div().id(id).flex_none().px(5).rounded(5).text_size(size).text_color(t.dim)
   .hover((s) => s.bg(t.raised).text_color(t.foreground)).tooltip(tip)
   .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); }).child(label);
@@ -488,7 +506,7 @@ function tabPanes(tabId) {
   const like = new Set(shared("pqmux.agentlike") || []);
   const ag = agents();
   const byPane = new Set(ag.map((a) => a.pane)), byTerm = new Set(ag.map((a) => a.address));
-  const ps = allPanes().filter((p) => p.tab === tabId && p.terminal);
+  const ps = keepOrder(`tab:${tabId}`, allPanes().filter((p) => p.tab === tabId && p.terminal), (p) => p.pane);
   const isAgent = (p) => byPane.has(p.pane) || byTerm.has(p.terminal) || like.has(p.pane)
     || Boolean(p.program?.agent) || (p.app || "").startsWith("claude");
   return { all: ps, agents: ps.filter(isAgent), shells: ps.filter((p) => !isAgent(p)) };
@@ -1275,7 +1293,7 @@ function menuItems(p) {
   return [];
 }
 
-// a project with agents, a space or terminals running something (after projectList set r.busy)
+// a project with agents, a space or terminals running something (r.busy: busyTerminals)
 const isOpenProject = (r) => Boolean(r.ss.length || r.space || r.busy.length);
 const statusColor = (t, st) => st === "blocked" ? t.blocked : st === "working" || st === "shell" ? t.working : st === "done" ? t.done : null;
 const railDot = (t, col) => (el) => el.when(Boolean(col), (e) => e.child(div().absolute().right(5).bottom(5).size(8).rounded(4).bg(col).border_1().border_color(t.surface || t.background)));
@@ -1521,6 +1539,10 @@ export default class PqMultiplexer extends View {
     });
   }
   // a rail: hovering it a moment opens the flyout
+  // the row under the mouse (this.hov), for buttons that show only there
+  hoverRow(id) {
+    return (h, cx) => { const v = h ? id : this.hov === id ? null : this.hov; if (v !== this.hov) { this.hov = v; cx.notify(); } };
+  }
   railHover(h, cx) {
     this.railIn = h;
     if (!h) return;
@@ -1767,8 +1789,11 @@ export default class PqMultiplexer extends View {
       const ss = live.filter((x) => projectOf(x.cwd, roots) === p.root);
       const status = worst([...(space ? [space.status] : []), ...ss.map((x) => x.status)]);
       const last = Math.max(p.last || 0, ...ss.map((x) => x.s?.last_api || 0));
-      return { ...p, space, ss, status, last, rank: status === "blocked" || status === "working" ? 0 : space ? 1 : 2 };
-    }).sort((a, b) => a.rank - b.rank || b.last - a.last || a.name.localeCompare(b.name));
+      return { ...p, space, ss, status, last, busy: busyTerminals(p.root) };
+    }).sort((a, b) => b.last - a.last || a.name.localeCompare(b.name));
+    // open projects first, where they first showed up (status and activity don't move them); the rest newest first
+    const open = keepOrder("projects", rows.filter(isOpenProject), (r) => r.root);
+    rows.splice(0, rows.length, ...open, ...rows.filter((r) => !isOpenProject(r)));
     if (collapsed() && !this.flyout) return this.renderProjectRail(t, rows, selected, now);
 
     // Claude sessions outside every project (e.g. one started in ~): listed apart, never in a project
@@ -1839,7 +1864,7 @@ export default class PqMultiplexer extends View {
   // a rail item's status dot colour (null: no dot) and the dot itself
 // the folded Projects: open projects as icons with a status dot; hover opens the full panels
   renderProjectRail(t, rows, selected, now) {
-    this.projectList(t, rows, selected, now);   // keeps pqmux.porder (⌃1-9) current and sets r.busy
+    this.projectList(t, rows, selected, now);   // keeps pqmux.porder (⌃1-9) current
     const open = rows.filter(isOpenProject);
     const item = (r) => {
       const col = statusColor(t, r.status);
@@ -1886,7 +1911,6 @@ export default class PqMultiplexer extends View {
   projectList(t, rows, selected, now) {
     const f = this.filter;
     const match = (r) => !f || r.name.toLowerCase().includes(f) || r.root.toLowerCase().includes(f);
-    for (const r of rows) r.busy = busyTerminals(r.root);
     const active = rows.filter((r) => match(r) && isOpenProject(r));
     const rest = rows.filter((r) => match(r) && !isOpenProject(r));
     const LIMIT = 10;
@@ -1997,8 +2021,10 @@ export default class PqMultiplexer extends View {
       const chip = pr ? prChip(t, pr) : ciChip(t, ci);
       const prUrl = pr?.url || ci?.url;
 
+      const hov = this.hov === `f-${id}`;
       const head = v_flex().id(`cp-f-${id}`).px(8).py(5).gap(2).rounded(8).cursor_pointer()
         .when(shown, (el) => el.bg(t.selected)).hover((s) => s.bg(shown ? t.selected : t.hover))
+        .on_hover(this.hoverRow(`f-${id}`))
         .on_click(() => {
           const ws = wsOf(root, f);
           setShared("pqmux.ws", ws);
@@ -2010,8 +2036,8 @@ export default class PqMultiplexer extends View {
         .child(h_flex().gap(6).items_center()
           .child(mark(t, status))
           .child(div().flex_1().min_w(0).truncate().font_medium().text_color(tabs.length ? t.foreground : t.muted).child(f.name))
-          .child(linkBtn(t, `cp-s-${id}`, "+ agent", "Another Claude agent in this workstream", () => this.addSession(root, f, feats)))
-          .when(!f.main && !tabs.length, (el) => el.child(linkBtn(t, `cp-rm-${id}`, "remove", "Remove the worktree (branch kept)", (cx) => this.removeFeature(root, f, cx))))
+          .when(hov, (el) => el.child(linkBtn(t, `cp-s-${id}`, "+ agent", "Another Claude agent in this workstream", () => this.addSession(root, f, feats))))
+          .when(hov && !f.main && !tabs.length, (el) => el.child(linkBtn(t, `cp-rm-${id}`, "remove", "Remove the worktree (branch kept)", (cx) => this.removeFeature(root, f, cx))))
           .when(Boolean(kind), (el) => el.child(div().flex_none().text_size(11.5).text_color(kindColor(t, kind)).child(cacheText(kind, rem))))
           .when(fi < 9, (el) => el.child(keyHint(t, "⌘", fi))))
         .when(Boolean(f.task), (el) => el.child(div().pl(20).truncate().text_size(11.5).text_color(t.muted).child(f.task)))
@@ -2027,7 +2053,37 @@ export default class PqMultiplexer extends View {
           .when(Boolean(kind) && kind !== "new", (el) => el.child(div().flex_none().text_color(kindColor(t, kind))
             .child(cacheLong(kind, rem, top, now)))));
 
-      const sessionRows = ss.map((x, i) => {
+      // everything running in the workstream, agents then terminals, in the strip's order: nothing
+      // lives only behind a strip tab
+      const ordered = keepOrder(`ws:${f.path}`, ss.slice(), (x) => x.a.pane);
+      const shellsHere = tabs.flatMap((tb) => tabPanes(tb.id).shells.map((p) => ({ p, tb })));
+      const n = ordered.length + shellsHere.length;
+      const branch = (i) => div().text_size(11).text_color(t.dim).child(i === n - 1 ? "└" : "├");
+      const procs = shared("pqmux.procs") || {};
+      const shownShell = terminalBlock();
+      const shellRows = shellsHere.map(({ p, tb }, j) => {
+        const e = procs[p.pane];
+        const [mk, col] = e ? procState(t, e) : ["❯", t.dim];
+        const on = shown && wantedView() === "terminal" && p.terminal === shownShell;
+        const d = (shared("pqmux.drawer") || {})[tb.id];
+        return h_flex().id(`cp-sh-${p.pane}`).h(24).pl(28).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+          .when(on, (el) => el.bg(t.hover)).hover((s) => s.bg(t.hover))
+          .tooltip(e ? e.cmd : p.cwd || p.title)
+          .on_click(() => {
+            const ws = wsOf(root, f);
+            setShared("pqmux.ws", ws);
+            setIn("pqmux.term", tb.id, p.terminal);
+            if (tb.id === shownTab()?.id) showShell(tb.id, p.terminal);
+            else goTab(spaceFor(root), tb, "terminal", ws);
+          })
+          .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "terminal", terminal: p.terminal, pane: p.pane }, 20); })
+          .child(branch(ordered.length + j))
+          .child(div().flex_none().text_size(11).text_color(col).child(mk))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(on ? t.foreground : t.muted)
+            .child(e?.name || shellLabel(p)))
+          .when(d?.open && d.addr === p.terminal, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.accent).tooltip("In the drawer").child("▾")));
+      });
+      const sessionRows = ordered.map((x, i) => {
         const [k, r] = cacheKind(x.s, now, x.status);
         return h_flex().id(`cp-ss-${x.a.address}`).h(24).pl(28).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
           .when(isFocused(x.a), (el) => el.bg(t.hover)).hover((s) => s.bg(t.hover))
@@ -2040,13 +2096,13 @@ export default class PqMultiplexer extends View {
             wantView("agent", ws);
           })
           .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "agent", terminal: x.a.address, pane: x.a.pane }, 20); })
-          .child(div().text_size(11).text_color(t.dim).child(i === ss.length - 1 ? "└" : "├"))
+          .child(branch(i))
           .child(mark(t, x.status))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(isFocused(x.a) ? t.foreground : t.muted)
+          .child(div().flex_1().min_w(40).truncate().text_size(12).text_color(isFocused(x.a) ? t.foreground : t.muted)
             .child(x.s?.title || x.a.title || x.a.address))
-          .child(div().flex_none().text_size(11.5).text_color(kindColor(t, k)).child(cacheLong(k, r, x.s, now)));
+          .child(div().flex_none().text_size(11.5).text_color(kindColor(t, k)).tooltip(cacheLong(k, r, x.s, now)).child(cacheText(k, r)));
       });
-      return v_flex().gap(1).child(head).children(sessionRows);
+      return v_flex().gap(1).child(head).children(sessionRows).children(shellRows);
     });
 
     return v_flex().size_full().min_h(0).text_size(13)
@@ -2074,14 +2130,16 @@ export default class PqMultiplexer extends View {
       const id = h.id.slice(0, 8);
       const canResume = h.transcript_exists && (h.cwds || []).some((c) => projectOf(c, [root]) === root);
       const title = h.title || (h.first_prompt || "").split("\n")[0] || "(untitled)";
+      const hov = this.hov === `h-${id}`;
       return v_flex().id(`cp-h-${id}`).px(8).py(4).gap(1).rounded(7).hover((s) => s.bg(t.hover))
+        .on_hover(this.hoverRow(`h-${id}`))
         .tooltip(`${h.first_prompt || ""}\n\n${h.id}`.trim())
         .child(h_flex().gap(6).items_center()
           .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(title))
-          .when(canResume, (el) => el.child(linkBtn(t, `cp-hr-${id}`, "resume", "Continue this conversation in a new agent tab", () => this.resumeSession(root, h))))
-          .child(linkBtn(t, `cp-hd-${id}`, "delete", "Delete this conversation for good (asks first)", () => askDelete({ id: h.id, title })))
-          .child(linkBtn(t, `cp-hl-${id}`, "log", "Open the readable conversation in VS Code",
-            () => openIn("Visual Studio Code", h.log))))
+          .when(hov && canResume, (el) => el.child(linkBtn(t, `cp-hr-${id}`, "resume", "Continue this conversation in a new agent tab", () => this.resumeSession(root, h))))
+          .when(hov, (el) => el.child(linkBtn(t, `cp-hd-${id}`, "delete", "Delete this conversation for good (asks first)", () => askDelete({ id: h.id, title })))
+            .child(linkBtn(t, `cp-hl-${id}`, "log", "Open the readable conversation in VS Code",
+              () => openIn("Visual Studio Code", h.log)))))
         .child(div().truncate().text_size(11).text_color(t.dim)
           .child([h.workstream || "-", `${h.prompts || 0} prompts`, h.cost_usd ? `$${h.cost_usd.toFixed(2)}` : "", h.last_active ? `${ago(h.last_active, now)} ago` : "", !h.transcript_exists ? "log only" : ""].filter(Boolean).join(" · ")));
     });
@@ -2141,6 +2199,16 @@ export default class PqMultiplexer extends View {
     const dr = shared("pqmux.drawer") || {};   // drawers of closed tabs
     if (Object.keys(dr).some((k) => !allPanes().some((p) => p.tab === k)))
       setShared("pqmux.drawer", Object.fromEntries(Object.entries(dr).filter(([k]) => allPanes().some((p) => p.tab === k))));
+    // pane orders: drop panes that are gone ("projects" stays: a project that opens again goes back to its place)
+    const panesNow = new Set(allPanes().map((p) => p.pane));
+    let pruned = false;
+    const ord = {};
+    for (const [k, v] of Object.entries(shared("pqmux.order") || {})) {
+      const keep = k === "projects" || !panesNow.size ? v : v.filter((x) => panesNow.has(x));
+      if (keep.length !== v.length) pruned = true;
+      if (keep.length) ord[k] = keep;
+    }
+    if (pruned) setShared("pqmux.order", ord);
     // a stack switch made outside the strip (palette, keys, CLI) becomes the wanted view
     const shown = activeView();
     let v = wantedView();
@@ -2693,14 +2761,14 @@ export default class PqMultiplexer extends View {
     // this workstream's agents in other app tabs (an older resume, another space): a click goes there
     const curWs = shared("pqmux.ws");
     const elsewhere = curWs && tab && tp.all.some((p) => p.cwd && within(p.cwd, curWs.path))
-      ? live.filter((x) => x.a.tab !== tab.id && x.pane && within(x.cwd, curWs.path)) : [];
+      ? keepOrder(`away:${tab.id}`, live.filter((x) => x.a.tab !== tab.id && x.pane && within(x.cwd, curWs.path)), (x) => x.a.pane) : [];
     const agentTab = (p, jump) => {
       const x = live.find((l) => l.a.pane === p.pane);
       const a = agents().find((g) => g.pane === p.pane);
       const st = x?.status ?? a?.status;
       const [k, r] = cacheKind(x?.s, now, st);
       const hit = x?.s?.hit != null ? ` · ${Math.round(x.s.hit * 100)}%` : "";
-      const on = p.terminal === shownAgent && child !== "terminal";
+      const on = work && p.terminal === shownAgent && child !== "terminal";
       return tabEl(`cp-at-${p.pane}`, on, kindColor(t, k))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "agent", terminal: p.terminal, pane: p.pane }, 20); })
         .on_click(() => (jump ? jumpTo(jump) : pickAgent(tab.id, p.terminal)))
@@ -2722,16 +2790,15 @@ export default class PqMultiplexer extends View {
         .on_click(() => openShell(p))
         .when(p.terminal === drawer, pinMark(p))
         .child(div().text_size(11).text_color(t.dim).child("❯"))
-        .child(div().max_w(tier >= 2 ? 200 : 120).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(p.name || base(p.cwd) || p.title))
-        .when(tier >= 1 && Boolean(p.title) && !p.name, (el) => el.child(div().max_w(120).truncate().text_size(11).text_color(t.dim).child(p.title)))
+        .child(div().max_w(tier >= 2 ? 200 : 120).truncate().text_size(12).text_color(on ? t.foreground : t.muted).child(shellLabel(p)))
+        .when(tier >= 1 && Boolean(p.cwd) && shellLabel(p) !== base(p.cwd), (el) => el.child(div().max_w(120).truncate().text_size(11).text_color(t.dim).child(base(p.cwd))))
         .when(canClose, (el) => el.child(closeX(`cp-sx-${p.pane}`, p, "terminal")));
     };
     // a process (a script, setup, merge): running with its ports, or how it ended
-    const procState = (e) => (e.exit == null ? ["▶", t.working] : e.exit === 0 ? ["✓", t.done] : [`✗ ${e.exit}`, t.blocked]);
     const procTab = (p) => {
       const e = procs[p.pane];
       const on = p.terminal === shownShell && child === "terminal";
-      const [mk, col] = procState(e);
+      const [mk, col] = procState(t, e);
       const ports = (procPorts[p.pane] || []).map((n) => `:${n}`).join(" ");
       return tabEl(`cp-pt-${p.pane}`, on, col).tooltip(`${e.cmd}${e.exit == null ? "" : `\nexited ${e.exit}; the tab is a shell now`}`)
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openMenu({ menu: "terminal", terminal: p.terminal, pane: p.pane }, 20); })
@@ -2813,7 +2880,7 @@ export default class PqMultiplexer extends View {
     const plain = tp.shells.filter((p) => !procs[p.pane]);
     const ps = tp.shells.filter((p) => procs[p.pane]);
     const procEls = ps.length > 2 && !this.procsOpen ? [procChip(ps)] : ps.map(procTab);
-    const tabs = work ? [...tp.agents.map((p) => agentTab(p)), ...elsewhere.map((x) => agentTab(x.pane, x)),
+    const tabs = tp.all.length ? [...tp.agents.map((p) => agentTab(p)), ...elsewhere.map((x) => agentTab(x.pane, x)),
       ...plain.map(shellTab), ...procEls, plus("agent"), plus("terminal")] : [];
     // two rows: the views (+ cache, VS Code), then this view's agent / terminal tabs at full width
     const ownRow = tier === 0 && view === "agent" && Boolean(act);
