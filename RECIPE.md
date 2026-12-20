@@ -20,22 +20,36 @@ Left to right, no title bar (traffic lights at 12,16), dark glass theme `pqglass
      cache time or age; the path and "N sessions"; and a cache line ("cache 41m · until 00:41",
      "cache expired 2d ago", "working · cache refreshing").
 2. **Workstreams column** (560 px, `#19191db0`): "Workstreams <project>" heading with "+".
-   One row per worktree (main first): status mark, name, cache time ("+ agent" / "remove" on
-   hover); the task; a stage badge (new / active / review / merged) with branch and ±dirty
-   ↑ahead ↓behind; under it a tree of everything running there: each Claude session (title, cache
-   time), then each terminal or process (▶ / ✓ / ✗, ▾ for the drawer's), in the order they first
-   appeared; a click shows it. Below: **History**, every past Claude session of the project
-   (title, workstream, prompts, cost, age; resume / delete / log on hover).
+   One row per worktree (main first): status mark, name, cache time ("◷26m", grey unless about to
+   expire; "+ agent" / "remove" on hover); the task; a stage badge (new / active / review /
+   merged) with branch (left out when it is the name) and ±dirty ↑ahead ↓behind; under it a tree
+   of everything running there, every label after a fixed 14 px status slot: each Claude session
+   (title; cache time only near expiry), then shells, then processes (▶ green / ✓ grey / ✗ red with
+   "exit N"; "pinned" on the drawer's), in the lanes' order; the row with the keyboard is filled; a
+   click shows it. Below: **Ended sessions**, every past Claude session of the project (title,
+   workstream, prompts, cost, age; resume / delete / log on hover).
 3. **Work column** (`#1c1c1fc2`):
-   - a 72 px strip, two rows: segmented views *Overview · Work n · Review · Changes · Files*, a
-     44 px cache bar with short text, a "VS Code ↗" button; second row: in Work, the workstream's
-     agents, terminals and processes in one row (title, cache or exit state and ports, ×,
-     + agent, + terminal) in every view (a click goes to Work), the workstream's name, branch and
-     task when nothing runs. Tabs and open projects keep the order they first appeared in.
-   - a drawer under the stack (hidden until ⌃`): one pinned terminal of the workstream.
+   - a 38 px view bar (`sessions`): segmented views *Overview · Work n · Review · Changes · Files*
+     (Work's count turns into an orange "!n" pill while an agent there needs you), then the shown
+     agent's context, cost (grey under $5) and cache ("◷ 26m left · until 15:35"; dimmed while a
+     terminal has the keyboard), a "VS Code ↗" button.
+   - below it a `split` row. The `main` column: `agenttabs` (38 px, the AGENTS lane: numbered
+     agent tabs with status, title, cache, × on the current or hovered one; + agent; a
+     "⇤ n terminals" chip when the terminals column is hidden), the view stack, `drawerbar` (28 px:
+     PINNED, the process state and name, "⌘N in Terminals", "⇥ to column", "⌄ hide ⌃`") and the
+     drawer (a pinned terminal, both hidden until ⌃`, and outside Work). The `side` column (620 px,
+     ⌘\\ hides it): `sidetabs` (38 px, the TERMINALS lane: numbered shell and process tabs that
+     shrink to fit, ⇣ on the pinned one; + shell, ⇥ hide) over `sidestack` (the chosen terminal, or
+     a "no terminal" card).
+     Only the lane with the keyboard is lit: its label in the accent, its current tab with the
+     accent border and a 2 px accent bar under it; the other lane's current tab keeps a grey
+     border. With the drawer focused, its header lights instead. Tabs keep the order they first
+     appeared in; only ⌥⇧⌘← / → or the tab menu moves one.
    - a stack showing the chosen view. Overview: name, branch, path, task, ports, buttons
-     (Start Claude, Open terminal, Review, Set up, VS Code), the newest handoff note, discovered
-     scripts (▶ runs one in a terminal), the workstream's history, the README.
+     (Start Claude, as a primary button only while no agent runs, else "+ agent"; + shell, Review,
+     Set up, VS Code), the newest handoff note, discovered scripts (each with its last run's state:
+     ▶ running / ✓ done / ✗ exit N, its age and tab; Run and Show buttons), the workstream's
+     sessions (open ones with "open · tab N" and Show), the README.
      Review: branch vs base with file list, commits and a diff (Menlo 12, green/red line tints);
      click a line to comment; buttons to send all comments to the agent, ask a reviewer agent,
      merge, push + PR, finish.

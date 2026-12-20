@@ -1023,7 +1023,9 @@ def sessions():
             "title": info.get("title") or ti.get("title") or "",
             "last_api": ti.get("last_api"), "ttl": ti.get("ttl") or CFG["default_ttl"],
             "ttl_known": bool(ti.get("ttl")), "hit": ti.get("hit"), "ctx": ti.get("ctx"),
-            "asks": bool(ti.get("asks")), "last_text": ti.get("last_text"),
+            # a pending AskUserQuestion isn't in the transcript yet: the PreToolUse hook says so
+            "asks": bool(ti.get("asks")) or hook.get("state") == "question",
+            "last_text": "asks you a question" if hook.get("state") == "question" else ti.get("last_text"),
             **status_of(sid),
             "status": (info.get("status") or {}).get("state") or t.get("status"),
         }
