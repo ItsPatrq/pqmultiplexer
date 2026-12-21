@@ -13,7 +13,7 @@ import { agents, checking, closeOverlay, exec, readTextFile, watchFolder, focuse
 // may land a moment later, so a read returns this copy's own write until Herdr's copy shows it, for
 // up to 1 s. If Herdr's copy changes to anything else (another panel wrote it), that wins.
 const OWN = new Set(["pqmux.view", "pqmux.agentsel", "pqmux.term", "pqmux.watch", "pqmux.waitcard", "pqmux.expect",
-  "pqmux.focusing", "pqmux.project", "pqmux.order", "pqmux.owner", "pqmux.tscope", "pqmux.drawer", "pqmux.pfocus", "pqmux.tname", "pqmux.kind", "pqmux.sidewide"]);
+  "pqmux.focusing", "pqmux.project", "pqmux.order", "pqmux.owner", "pqmux.tscope", "pqmux.drawer", "pqmux.pfocus", "pqmux.tname", "pqmux.kind", "pqmux.sidewide", "pqmux.depth"]);
 const recent = new Map();   // key -> {value, json, before (Herdr's copy then, as JSON), at}
 function shared(key) {
   const w = recent.get(key);
@@ -1113,15 +1113,31 @@ function newPane(kind) {
   }
   setShared("pqmux.view", kind);
   if (kind === "terminal") openSide();
-  splitIn(tab.id, kind, kind === "agent" ? claudeArgv() : undefined, kind === "terminal" ? { owner: ownerFor(tp) } : {});
+  splitIn(tab.id, kind, kind === "agent" ? claudeArgv() : termArgv(tabWs(tab.id)), kind === "terminal" ? { owner: ownerFor(tp) } : {});
   if (kind === "agent") selectChild(childFor("agent", tp));   // "Starting Claude", not the old session
+}
+// A terminal not shown in a block keeps the size of its pane in the tab's own (hidden) split layout.
+// Splitting the last pane every time halved it down to 1 row, and showing such a terminal later
+// resized it at once to the block's size: the shell redrew its prompt at each size, and output
+// printed meanwhile was wrapped for the wrong width. So split the tallest pane: pqmux.depth
+// {pane: times halved}; panes from before it count as the old chain left them (pane i of n, from 0:
+// i + 1 halvings, the last one as many as the one before it). A closed pane's neighbour keeps its
+// count, so the pick can drift a little; it only has to avoid the 1-row chain.
+function splitTarget(ps) {
+  const depth = shared("pqmux.depth") || {};
+  const d = (p, i) => depth[p.pane] ?? Math.min(i + 1, ps.length - 1);
+  let best = null, bd = Infinity;
+  ps.forEach((p, i) => { if (d(p, i) < bd) { best = p; bd = d(p, i); } });
+  return best ? { pane: best.pane, depth: bd } : null;
 }
 // Every new pane starts through splitIn or startTab: they record an expectation (see expect).
 // extra: {session, setup} for the expectation
 function splitIn(tabId, kind, argv, extra = {}) {
   const ps = tabPanes(tabId).all;
-  expect({ kind, tab: tabId, known: ps.map((p) => p.pane), ...extra });
-  run("pane.split", { direction: "down", pane: ps[ps.length - 1]?.pane, ...(argv ? { argv } : {}) });
+  const at = splitTarget(ps);
+  expect({ kind, tab: tabId, known: ps.map((p) => p.pane), ...(at ? { depth: at.depth + 1 } : {}), ...extra });
+  if (at) setIn("pqmux.depth", at.pane, at.depth + 1);
+  run("pane.split", { direction: "down", pane: at?.pane, ...(argv ? { argv } : {}) });
 }
 // a pane in a new tab of the space, or in a new space (named after the root) when there is none
 function startTab(kind, { root, space, name, folder, argv, ...extra }) {
@@ -1145,10 +1161,14 @@ function wsEnv(ws) {
   const name = `${base(ws.root)}-${base(ws.path)}`.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
   return `export PQMUX_PORT_BASE=${ws.ports} PORT=${ws.ports} COMPOSE_PROJECT_NAME=${name}; `;
 }
+// A new shell waits for its first resize (its block taking it, about 1.5 s at most) before it starts: its
+// pane begins at the size of its place in the tab's hidden split layout, and a prompt drawn at
+// that size is redrawn, garbled, once the block resizes it (see splitTarget).
+const SETTLE = 'S=$(stty size 2>/dev/null); i=0; while [ $i -lt 20 ] && [ "$(stty size 2>/dev/null)" = "$S" ]; do sleep 0.05; i=$((i+1)); done; ';
 function termArgv(ws, cmd) {
   const env = wsEnv(ws);
   if (cmd) return ["/bin/zsh", "-lc", env + cmd];
-  return env ? ["/bin/zsh", "-lc", env + 'exec "${SHELL:-/bin/zsh}" -l'] : undefined;
+  return ["/bin/sh", "-c", SETTLE + env + 'exec "${SHELL:-/bin/zsh}" -l'];
 }
 // start something in a workstream: kind "agent" (Claude, optionally with a first message), or
 // "terminal" with an optional command (a process, named name); setup: a command to run in a terminal
@@ -2726,9 +2746,9 @@ export default class PqMultiplexer extends View {
       setShared("pqmux.procs", Object.fromEntries(Object.entries(procs).filter(([k]) => alive.has(k))));
     if (shared("pqmux.agentlike")) setShared("pqmux.agentlike", null);   // old sticky list: agents are live now
     // drawers and owners of panes that are gone (a closed agent's terminals become detached)
-    for (const key of ["pqmux.drawer", "pqmux.owner", "pqmux.tname", "pqmux.kind"]) {
+    for (const key of ["pqmux.drawer", "pqmux.owner", "pqmux.tname", "pqmux.kind", "pqmux.depth"]) {
       const m = shared(key) || {};
-      const keep = ([k, v]) => alive.has(k) && (key === "pqmux.owner" ? alive.has(v) : key === "pqmux.tname" || key === "pqmux.kind" || (v && v.open !== false));   // open:false: old "unpinned"
+      const keep = ([k, v]) => alive.has(k) && (key === "pqmux.owner" ? alive.has(v) : key !== "pqmux.drawer" || (v && v.open !== false));   // open:false: old "unpinned"
       if (alive.size && !Object.entries(m).every(keep)) setShared(key, Object.fromEntries(Object.entries(m).filter(keep)));
     }
     // pane orders: drop panes that are gone ("projects" stays: a project that opens again goes back to its place)
@@ -2775,12 +2795,15 @@ export default class PqMultiplexer extends View {
       this.ranSetup.add(e.id);
       const proc = newProc("setup", e.setup.cmd);
       // quiet: it runs beside the agent without taking the view
-      expect({ kind: "terminal", tab, known: tabPanes(tab).all.map((p) => p.pane).concat(pane.pane), quiet: true, proc, owner: pane.pane });
+      const dp = ((shared("pqmux.depth") || {})[pane.pane] ?? e.depth ?? 0) + 1;   // both halves of the split
+      setIn("pqmux.depth", pane.pane, dp);
+      expect({ kind: "terminal", tab, known: tabPanes(tab).all.map((p) => p.pane).concat(pane.pane), quiet: true, proc, owner: pane.pane, depth: dp });
       run("pane.split", { direction: "down", pane: pane.pane, argv: procArgv(e.setup.ws, e.setup.cmd, proc.id) });
     }
     const up = e.kind !== "agent" || agents().some((a) => a.pane === pane.pane);   // Claude is up
     // lock the pane in: a later pane in the same tab (that setup terminal) is not it
     updateExpected(e, { pane: pane.pane, tab, setup: null, shown: up });
+    if (e.depth != null && (shared("pqmux.depth") || {})[pane.pane] == null) setIn("pqmux.depth", pane.pane, e.depth);
     const kind = e.kind === "agent" ? "agent" : "terminal";
     if ((shared("pqmux.kind") || {})[pane.pane] !== kind) setIn("pqmux.kind", pane.pane, kind);
     if (e.kind !== "agent") {
@@ -3377,7 +3400,7 @@ export default class PqMultiplexer extends View {
   renderSessions(t, lane = "agents") {
     const now = this.now;
     // the bar fits its width: full, compact (shorter labels), narrow (icons, no per-tab extras),
-    // tiny (the shown agent's summary gets a row of its own; the block grows to hold it)
+    // tiny (the agent lane's meters keep only their bars' short forms)
     const W = this.barW || 9999;
     try { this.vw = globalThis.window?.viewport_size?.()?.width || this.vw; } catch (e) { /* no window (check) */ }
     const tier = W >= 1080 ? 3 : W >= 820 ? 2 : W >= 620 ? 1 : 0;
@@ -3508,14 +3531,14 @@ export default class PqMultiplexer extends View {
         : "No API call yet.";   // the bar: prompt cache time left
       const frac = k === "live" ? 1 : r != null && r > 0 ? r / s.ttl : 0;
       const ctx = s.ctx_pct != null ? h_flex().flex_none().gap(7).items_center()
-        .when(tier >= 3 || tier === 0, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Context")))
-        .child(ctxBar(t, s, tier >= 3 || tier === 0 ? 120 : 60, "cp-ctx-main"))
-        .when(tier >= 2 || tier === 0, (el) => el.child(div().text_size(11.5).text_color(t.muted).child(`${Math.round(s.ctx_used / 1000)}k / ${s.ctx_size >= 1e6 ? `${s.ctx_size / 1e6}M` : `${Math.round(s.ctx_size / 1000)}k`}`))) : null;
+        .when(tier >= 3, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("Context")))
+        .child(ctxBar(t, s, tier >= 3 ? 120 : 60, "cp-ctx-main"))
+        .when(tier >= 2, (el) => el.child(div().text_size(11.5).text_color(t.muted).child(`${Math.round(s.ctx_used / 1000)}k / ${s.ctx_size >= 1e6 ? `${s.ctx_size / 1e6}M` : `${Math.round(s.ctx_size / 1000)}k`}`))) : null;
       const cost = s.cost != null ? div().flex_none().text_size(11.5).text_color(s.cost >= 5 ? t.working : t.muted).tooltip("This session's cost so far").child(`$${s.cost.toFixed(2)}`) : null;
-      summary = h_flex().flex_none().gap(tier >= 2 || tier === 0 ? 14 : 10).items_center()
+      summary = h_flex().flex_none().gap(tier >= 2 ? 14 : 10).items_center()
         .when(Boolean(ctx), (el) => el.child(ctx)).when(Boolean(cost), (el) => el.child(cost))
         .child(h_flex().id("cp-cache").flex_none().gap(7).items_center().tooltip(tip)
-        .when(tier !== 1, (el) => el.child(div().w(44).h(4).rounded(2).bg(t.raised).child(div().h_full().rounded(2).bg(kindColor(t, k)).w(Math.round(44 * frac)))))
+        .when(tier >= 2, (el) => el.child(div().w(44).h(4).rounded(2).bg(t.raised).child(div().h_full().rounded(2).bg(kindColor(t, k)).w(Math.round(44 * frac)))))
         .child(div().text_size(11.5).text_color(kindColor(t, k)).child(text)));
     }
 
@@ -3602,15 +3625,16 @@ export default class PqMultiplexer extends View {
         laneLabel("Agents", "agents", "This workstream's Claude sessions. With one focused: ⌘1-9 pick, ⇧⌘[ ] step, ⌥⇧⌘← → move, ⌘T new, ⌘W close"),
         h_flex().id("cp-atabs").flex_1().min_w(0).gap(6).items_center().overflow_x_scrollbar()
           .children([...tp.agents.map((p, i) => agentTab(p, null, i)), ...elsewhere.map((x) => agentTab(x.pane, x))]),
+        // the shown agent's meters beside its tabs (dimmed while a terminal has the keyboard)
+        div().flex_none().opacity(!keyLane || keyLane === "agents" ? 1 : 0.6).child(summary),
         plus("agent"), ...(sideTerms ? [sideTerms] : [])]);
     }
-    // the view bar: views, the shown agent's meters (dimmed while a terminal has the keyboard), VS Code
+    // the view bar: views, VS Code
     return sizeWatch(h_flex().id("cp-bar").size_full().px(10).gap(8).items_center().min_w(0).text_size(12))
       .child(h_flex().flex_none().p(2).gap(2).rounded(8).bg(t.raised)
         .child(seg("overview", "Overview")).child(seg("work", "Work", tp.agents.length + elsewhere.length))
         .child(seg("review", "Review")).child(seg("changes", "Changes")).child(seg("files", "Files")))
       .child(div().flex_1().min_w(0))
-      .child(div().flex_none().opacity(keyLane === "agents" || !work ? 1 : 0.5).child(summary))
       .when(Boolean(cardBack), (el) => el.child(cardBack))
       .child(vscode);
   }
