@@ -47,6 +47,11 @@
     "cmd-\\": "pqmultiplexer.side",
     "cmd-t": "pqmultiplexer.new",
     "cmd-w": "pqmultiplexer.close",
+    "cmd-shift-w": "pqmultiplexer.close",
+    "cmd-n": "pqmultiplexer.new-workstream",
+    "cmd-.": "pqmultiplexer.menu",
+    "cmd-/": "pqmultiplexer.keys",
+    "cmd-shift-j": "pqmultiplexer.back",
     "cmd-p": "mod.open:pq-picker",
     "cmd-b": {
       "command": "layout.toggle",
