@@ -393,6 +393,8 @@ def fork_point(path, base):
 
 
 def review(path, base):
+    if git(path, "rev-parse", "--verify", "--quiet", "HEAD") is None:
+        return out({"error": "No commits yet"})
     fp = fork_point(path, base)
     if not fp:
         return out({"error": f"no common history with {base}"})
@@ -409,8 +411,18 @@ def review(path, base):
             k = None
         files[n] = {"file": n, "add": k, "del": 0, "new": True}
     dirty = bool((git(path, "status", "--porcelain") or "").strip())
+    # a merge that stopped in the main checkout: its conflicts, and whether it is this branch's
+    merging, c = None, common_dir(path)
+    if c and Path(c).name == ".git" and (Path(c) / "MERGE_HEAD").exists():
+        main = str(Path(c).parent)
+        try:   # "Merge branch 'feat/x'" (git's own message)
+            m = re.search(r"'([^']+)'", (Path(c) / "MERGE_MSG").read_text())
+        except OSError:
+            m = None
+        merging = {"branch": m.group(1) if m else None, "files": (git(main, "diff", "--name-only", "--diff-filter=U") or "").splitlines(),
+                   "mine": (Path(c) / "MERGE_HEAD").read_text().split()[:1] == (git(path, "rev-parse", "HEAD") or "").split()}
     out({"base": base, "fork": fp[:9], "commits": [{"sha": c[0], "subject": c[1] if len(c) > 1 else ""} for c in commits],
-         "files": sorted(files.values(), key=lambda f: f["file"]), "dirty": dirty})
+         "files": sorted(files.values(), key=lambda f: f["file"]), "dirty": dirty, "merging": merging})
 
 
 def review_diff(path, base, file):
@@ -527,6 +539,8 @@ def discover_scripts(path):
 
 def overview(path):
     P = Path(path)
+    if not P.is_dir():
+        return out({"path": path, "missing": True})
     readme = next((P / n for n in ("README.md", "readme.md", "Readme.md", "README.markdown", "README.rst", "README.txt", "README")
                    if (P / n).exists()), None)
     text = ""
@@ -827,7 +841,7 @@ STATUS = CLAUDE / "pqmux-status"
 
 
 def status_of(sid):
-    """model and context use from the session's last status-line update"""
+    """model, effort and context use from the session's last status-line update"""
     try:
         d = json.loads((STATUS / f"{sid}.json").read_text()) if sid else {}
     except (OSError, ValueError):
@@ -837,7 +851,7 @@ def status_of(sid):
     pct = cw.get("used_percentage")
     if used and size:
         pct = min(100, used * 100 / size)
-    return {"model": (d.get("model") or {}).get("display_name"), "ctx_pct": pct, "ctx_used": used,
+    return {"model": (d.get("model") or {}).get("display_name"), "effort": (d.get("effort") or {}).get("level"), "ctx_pct": pct, "ctx_used": used,
             "ctx_size": size, "cost": (d.get("cost") or {}).get("total_cost_usd")}
 
 
@@ -1199,6 +1213,8 @@ def prs(root):
     res = {"branches": {}, "main": None, "worktrees": {f["branch"]: f for f in list_features(root) if f.get("branch")}}
     if items is None:
         res["error"] = "gh pr list failed"
+        a = run([gh, "auth", "status"], cwd=root, timeout=10)   # "failed": the panel keeps what it knew
+        res["failed"] = "login" if a and "not logged in" in f"{a.stdout}{a.stderr}".lower() else "network"
     for pr in sorted(items or [], key=lambda x: x.get("updatedAt") or ""):
         prev = res["branches"].get(pr.get("headRefName"))
         if prev and prev["state"] == "OPEN" and pr.get("state") != "OPEN":

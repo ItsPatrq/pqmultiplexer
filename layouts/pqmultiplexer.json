@@ -250,6 +250,20 @@
                       ]
                     }
                   ]
+                },
+                {
+                  "id": "agentfoot",
+                  "type": "block",
+                  "content": {
+                    "mod": "pqmultiplexer",
+                    "props": {
+                      "panel": "agentfoot"
+                    }
+                  },
+                  "size": {
+                    "px": 26
+                  },
+                  "hidden": true
                 }
               ],
               "resizable": false
