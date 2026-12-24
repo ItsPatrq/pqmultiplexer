@@ -14,6 +14,8 @@ and does.
 
 The pictures show demo data, rendered by a simulator of the app.
 
+What changed in each version, with pictures: [CHANGELOG.md](CHANGELOG.md).
+
 - Project = a git repo under `~/Dev` (configurable).
 - Workstream = a git worktree at `<repo>.worktrees/<name>` on branch `feat/<name>` (the main
   checkout is `main`); one app tab.
