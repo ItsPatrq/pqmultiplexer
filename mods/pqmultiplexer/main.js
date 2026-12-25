@@ -2182,6 +2182,7 @@ function terminalItems(addr, paneId, inside) {
   const info = sessionsNow()[addr];
   const cwd = sessionCwd(info, mp, knownRoots());
   const siblings = mp ? tabPanes(mp.tab).all.length : 0;
+  const sel = inside ? selectedPath(addr) : null;   // before the menu closes
   const what = ag ? "agent" : "terminal";
   const tp = mp ? tabPanes(mp.tab) : null;
   const own = (() => {   // a terminal and its agent
@@ -2224,6 +2225,7 @@ function terminalItems(addr, paneId, inside) {
       ...(ag && info?.id ? [
         { label: "Copy session id", icon: "clock", run: () => copyText(info.id) },
         { label: "Open log", icon: "file-text", run: () => openLog(cwd || home(), info.id) },
+        ...(mp && tp.agents.some((p) => p.pane === mp.pane) ? [{ label: "Restart with sandbox access…", icon: "panel-right", run: () => askGrant(addr, mp.pane, sel) }] : []),
       ] : []),
       ...(inside ? [{ label: "Send right-clicks to the program", icon: "monitor", run: () => run("terminal.right_click", { terminal: addr, to: "program" }) }] : []),
     ],
@@ -2238,6 +2240,33 @@ function terminalItems(addr, paneId, inside) {
     ...groups.flatMap((g, i) => (i ? [{ sep: true }, ...g] : g)),
   ];
 }
+// ---------------------------------------------------------------- one-time sandbox access
+// A sandbox can't be widened while it runs: the agent restarts in its place, same conversation, with the
+// path added for that run only (sclaude --allow-read / --allow-write). Nothing is saved: resumed later, it
+// has the usual sandbox again. The dialog itself starts it, not a command: an agent can run commands.
+const askGrant = (addr, pane, sel) => openOverlay({ mod: "pqmultiplexer", kind: "dialog", modal: true, props: { panel: "grant", addr, pane, sel }, width: 560, height: 420 });
+// the path selected in a terminal (one that wraps too), else null
+function selectedPath(addr) {
+  const sel = terminals().find((x) => x.address === addr)?.selection;
+  if (!sel) return null;
+  const [a, b] = [sel.start, sel.end].sort((x, y) => x.row - y.row || x.col - y.col);
+  const rows = b.row - a.row < 8 ? terminalRows(addr, a.row, b.row - a.row + 1)?.rows || [] : [];
+  // columns, not cells: a wide character is one cell over two columns
+  const text = rows.map((r, i) => {
+    let col = 0, out = "";
+    for (const c of r.cells) { if ((i || col >= a.col) && (i < rows.length - 1 || col <= b.col)) out += c.text || " "; col += c.wide ? 2 : 1; }
+    return out.trim();
+  }).join("").replace(/^['"`]|['"`.,:]+$/g, "");
+  return /^(~\/|\/)[^\n]*$/.test(text) ? text : null;
+}
+// waits until the old Claude let go of the conversation: two of them would both write to it
+const AFTER = 'p=$1; shift; i=0; while kill -0 "$p" 2>/dev/null; do i=$((i+1)); [ $i -gt 150 ] && { echo "The old agent is still running. Resume it from Ended sessions."; exec "${SHELL:-/bin/zsh}"; }; sleep 0.1; done; exec "$@"';
+function restartWith(p, id, info, flags) {
+  setShared("pqmux.closed", [...(shared("pqmux.closed") || []).slice(-30), p.terminal]);   // on purpose: no "ended" notice
+  splitIn(p.tab, "agent", ["/bin/sh", "-c", AFTER, "sh", String(info.pid), ...claudeArgv(), ...flags, "--resume", id],
+    { folder: info.cwd, session: id, replaces: [p.pane], heir: true });
+}
+
 // everything running in a project ends: say what, and ask
 function spacePanes(space) { return allPanes().filter((p) => p.terminal && space.tabs.some((x) => x.id === p.tab)); }
 function askCloseSpace(root, space) {
@@ -2329,6 +2358,7 @@ const RENDER = {
   menu: (v, t) => v.renderMenu(t),
   newproject: (v, t) => v.renderNewProject(t),
   past: (v, t) => v.renderPast(t),
+  grant: (v, t) => v.renderGrant(t),
   confirm: (v, t) => v.renderConfirm(t),
   keys: (v, t) => v.renderKeys(t),
 };
@@ -2340,6 +2370,7 @@ export default class PqMultiplexer extends View {
     if (this.panel === "newproject") return this.initNewProject(cx);
     if (this.panel === "waiting") return this.initWaiting(cx);
     if (this.panel === "past") return this.initPast(cx);
+    if (this.panel === "grant") return this.initGrant(cx);
     if (this.panel === "overview" || this.panel === "review") {
       this.handle = cx.focus_handle();
       this.kScroll = ScrollHandle.new();   // the diff / the Overview's page
@@ -3615,6 +3646,7 @@ export default class PqMultiplexer extends View {
     // picked at once, even before Claude registers: the strip marks it and the old agent isn't
     // taken as the shown one meanwhile (clickedAgent holds it until it registers). Only marked: the
     // agent block would show another project's agent until this one is up.
+    if (e.replaces) this.takePlace(e, tab, pane.pane);   // restarted with more sandbox access
     if (!e.pane) markAgent(tab, pane.terminal);
     // up: show it, unless the person went elsewhere meanwhile (another tab, agent or view)
     const f = shared("pqmux.focusing");
@@ -3630,6 +3662,13 @@ export default class PqMultiplexer extends View {
     this.replaced.add(e.id);
     const all = shared("pqmux.order") || {}, k = `tab:${tab}`, cur = all[k] || [], i = cur.findIndex((x) => e.replaces.includes(x));
     if (i >= 0) { const o = cur.filter((x) => x !== pane); o.splice(o.indexOf(cur[i]), 0, pane); setShared("pqmux.order", { ...all, [k]: o }); }
+    if (e.heir) {   // the agent restarted: its terminals, its pinned one and its name stay with it
+      const [old] = e.replaces, own = shared("pqmux.owner") || {}, dr = shared("pqmux.drawer") || {};
+      if (Object.values(own).includes(old)) setShared("pqmux.owner", Object.fromEntries(Object.entries(own).map(([k, v]) => [k, v === old ? pane : v])));
+      if (dr[old]) setShared("pqmux.drawer", { ...Object.fromEntries(Object.entries(dr).filter(([k]) => k !== old)), [pane]: dr[old] });
+      const name = allPanes().find((p) => p.pane === old)?.name;
+      if (name) run("pane.rename", { pane, name });
+    }
     for (const x of e.replaces) if (allPanes().some((p) => p.pane === x)) run("pane.close", { pane: x });
   }
 
@@ -3736,6 +3775,80 @@ export default class PqMultiplexer extends View {
         .child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked).child(np.error || ""))
         .child(btn("np-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
         .child(btn("np-create", np.busy ? "Creating…" : "Create project", true, (_e, cx) => this.createProject(cx))));
+  }
+
+  // ------------------------------------------------------------- one-time sandbox access
+  initGrant(cx) {
+    const { addr, sel } = props();
+    this.gr = { write: false, info: null, check: null, error: null };
+    this.grId = sessionsNow()[addr]?.id;   // the conversation the person asked about
+    this.grPath = InputState.new({ value: sel || "", placeholder: "~/folder or ~/folder/file" });
+    this.grPath.on("change", (_e, cx) => this.checkGrant(cx));
+    this.grPath.on("submit", (_e, cx) => this.doGrant(cx));
+    this.grPath.focus();
+    cx.spawn(async (cx) => {
+      await detectTools();
+      const i = this.grId ? await call("grant-info", addr, this.grId) : null;
+      this.gr.info = i || { error: "Could not read this agent's session." };
+      if (sel) this.checkGrant(cx);
+      cx.notify();
+    });
+  }
+  // what the typed path opens; only the answer for the text as it is now counts
+  checkGrant(cx) {
+    const text = this.grPath.value().trim();
+    this.gr.check = null; this.gr.error = null;
+    cx.notify();
+    if (!text) return;
+    cx.spawn(async (cx) => {
+      const c = await call("grant-check", text);
+      if (this.grPath.value().trim() !== text) return;
+      this.gr.check = c || { error: "Could not check that path." };
+      cx.notify();
+    });
+  }
+  doGrant(cx) {
+    const { addr, pane } = props(), g = this.gr, c = g.check;
+    if (!g.info || g.info.error || !c?.path || g.done) return;
+    const p = panes().find((x) => x.pane === pane && x.terminal === addr);
+    if (!p || sessionsNow()[addr]?.id !== this.grId) { g.error = "This agent has changed meanwhile. Open the menu again."; cx.notify(); return; }
+    g.done = true;
+    restartWith(p, this.grId, g.info, [...g.info.flags, g.write ? "--allow-write" : "--allow-read", c.path]);
+    closeOverlay(props().overlay);
+  }
+  renderGrant(t) {
+    const g = this.gr, i = g.info, c = g.check, { addr } = props();
+    const close = () => closeOverlay(props().overlay);
+    const x = liveSessions().find((l) => l.a.address === addr);
+    const busy = x?.status === "working" || x?.status === "shell";
+    const had = (i?.flags || []).flatMap((f, n, all) => (/^--allow-(read|write)$/.test(f) ? [`${tilde(all[n + 1])}${f === "--allow-write" ? " (read and write)" : ""}`] : []));
+    const ok = Boolean(i && !i.error && c?.path);
+    const label = (s) => div().pt(6).text_size(11.5).text_color(t.dim).child(s);
+    const pick = (id, text, on, fn) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(7).cursor_pointer().border_1()
+      .border_color(on ? t.accent : t.border).text_size(12).text_color(on ? t.foreground : t.muted).hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => { fn(cx); cx.notify(); }).child(text);
+    const blocked = i?.blocked || [];
+    const says = c?.error || (c?.path ? `Opens ${c.dir ? "the folder and everything in it" : "this file"}: ${tilde(c.path)}` : "");
+    return v_flex().size_full().bg(t.popover).p(20).gap(8).text_size(12.5).text_color(t.foreground)
+      .on_key_down((e) => { if (e.key === "escape") close(); })
+      .child(div().flex_none().text_size(15).font_semibold().child("Restart with sandbox access"))
+      .child(div().flex_none().text_color(t.muted).child("The agent restarts here with the same conversation. The access ends when it does."))
+      .child(v_flex().id("gr-body").flex_1().min_h(0).gap(6).overflow_y_scrollbar()
+        .when(blocked.length > 0, (el) => el.child(label("Blocked lately"))
+          .child(h_flex().gap(6).flex_wrap().children(blocked.map((b, n) => pick(`gr-b-${n}`, tilde(b), c?.path === b, (cx) => { this.grPath.set_value(b); this.checkGrant(cx); })))))
+        .child(label("File or folder"))
+        .child(Input.new(this.grPath).h(30).flex_none().px(8).rounded(7).border_1().border_color(c?.error ? t.blocked : t.border).bg(t.background).text_size(12.5).text_color(t.foreground))
+        .when(Boolean(says), (el) => el.child(div().text_size(12).text_color(c?.error ? t.blocked : t.muted).child(says)))
+        .when(Boolean(c?.note), (el) => el.child(div().text_size(12).text_color(t.blocked).child(c.note)))
+        .child(h_flex().pt(4).gap(6)
+          .child(pick("gr-r", "Read only", !g.write, () => { g.write = false; }))
+          .child(pick("gr-w", "Read and write", g.write, () => { g.write = true; })))
+        .when(had.length > 0, (el) => el.child(label(`Keeps from this run: ${had.join(", ")}`)))
+        .when(busy, (el) => el.child(div().pt(4).text_size(12).text_color(t.blocked).child("It is still working: this stops its current turn."))))
+      .child(h_flex().flex_none().gap(8).items_center().justify_end()
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked).child(g.error || i?.error || ""))
+        .child(textBtn(t, "gr-no", "Cancel", false, close, { h: 30, px: 14, tip: "Esc" }))
+        .child(textBtn(t, "gr-yes", "Restart with access", true, (_e, cx) => this.doGrant(cx), { h: 30, px: 14, dim: !ok })));
   }
 
   // ------------------------------------------------------------- an ended conversation
