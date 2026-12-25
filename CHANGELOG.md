@@ -2,6 +2,28 @@
 
 Versions are git tags. Each has the same notes as a [release](https://github.com/ItsPatrq/pqmultiplexer/releases).
 
+## v0.2.1 · 2026-12-25
+
+New agents start reliably, and an agent can get more sandbox access for one run. [All code changes](https://github.com/ItsPatrq/pqmultiplexer/compare/v0.2.0...v0.2.1).
+
+### Fixed
+
+- **New agent opened a plain shell.** A question in `~/.zshrc` (such as oh-my-zsh's "Would you like to update?") kept Claude from starting in a new tab. Agents no longer start through your interactive shell.
+- **New agent showed another project's agent first.** You now go straight to the right tab, which says "Starting the agent…" until the new one is ready.
+- **A starting agent pulled you back.** If you go elsewhere while it starts, you stay there.
+
+### New
+
+- **Restart with sandbox access…** in an agent's right-click menu (its tab, its row or the chat) opens one more file or folder to it, read only or read and write. The same conversation restarts in the same place, and the access lasts for that run only. It suggests paths the sandbox blocked lately, or the path selected in the chat. Needs an `sclaude` wrapper that takes `--allow-read PATH` and `--allow-write PATH`.
+
+### Changed
+
+- When the only agent in a tab quits, its tab closes. A tab's first agent used to leave a shell behind.
+
+### Known issues
+
+- While you write the first comment on a branch with red CI, Review still shows two blue buttons.
+
 ## v0.2.0 · 2026-12-24
 
 Ten rounds of UX review and fixes. Seven areas of the window changed. The daily flows, from starting work to finishing it, now show the next step, and most of them run by keyboard. [All code changes](https://github.com/ItsPatrq/pqmultiplexer/compare/v0.1.0...v0.2.0).
