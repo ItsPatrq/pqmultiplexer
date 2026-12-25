@@ -21,6 +21,10 @@ What changed in each version, with pictures: [CHANGELOG.md](CHANGELOG.md).
   checkout is `main`); one app tab.
 - Agent tabs = Claude Code sessions in the workstream, each with a prompt-cache timer. Started
   with `~/.local/bin/sclaude` when you have such a sandbox wrapper, else `claude`.
+  Right-click an agent (its tab, its row or the chat) > **Restart with sandbox access…** opens one more file
+  or folder to it: same conversation, for that run only. It suggests the paths the sandbox blocked
+  lately, or the path you selected in the chat. Needs a wrapper that takes `--allow-read PATH` and
+  `--allow-write PATH`.
 - Terminal tabs = shells and scripts in the workstream.
 
 ## Install

@@ -248,7 +248,9 @@ function openVSCode(cx) {
 function tabProject(tabId, roots) {
   for (const x of liveSessions()) if (x.a.tab === tabId) { const r = projectOf(x.cwd, roots); if (r) return r; }
   for (const p of allPanes()) if (p.tab === tabId && p.cwd) { const r = projectOf(p.cwd, roots); if (r) return r; }
-  return null;
+  // a tab just made here, its folder not reported yet: the project it was made for, or the selection
+  // would drop to "no project" for a moment
+  return expected().find((e) => e.root && (e.tab ? e.tab === tabId : isExpectedTab(e, tabId)))?.root || null;
 }
 // show a project everywhere: its space, else the space of a Claude working in it; else the
 // right side shows "nothing open" for it (sync handles that)
@@ -301,7 +303,8 @@ function liveIds() {
 //   {id, kind: "agent" | "terminal", tab (null: a new tab, named name; filled in once its pane
 //    shows), known (panes then), knownTabs, pane (once it shows), shown (its agent / shell is on
 //    screen), session (a resumed conversation: hidden from History meanwhile), setup ({ws, cmd}: run
-//    beside it), at}
+//    beside it), root (a new tab's project), start (argv still to be started in the new tab), starter
+//    (the shell that tab opened with, see startTab), here (its tab has been on screen), at}
 // syncView matches each to its pane and shows it; until then the agent block shows "Starting Claude"
 // instead of the previously focused (old) session. An entry stays its full 30 s after it is shown,
 // so a resumed conversation isn't offered again before Claude reports holding it.
@@ -324,6 +327,9 @@ function isExpectedTab(e, tabId) {
   const tab = spaces().flatMap((sp) => sp.tabs).find((t) => t.id === tabId);
   return !e.name || tab?.name === e.name;
 }
+
+// the shells new tabs opened with, until what was asked for runs beside them (see startTab)
+const starters = () => new Set(expected().filter((e) => e.starter).map((e) => e.starter));
 
 // terminals of a project running a program (rsync, a dev server...): not idle shells, not agents
 const WRAPPERS = new Set(["caffeinate", "nohup", "time", "sudo", "env", "npx", "uvx"]);
@@ -610,7 +616,8 @@ function tabPanes(tabId) {
   const starting = startingPanes();
   // a pane opened here as a terminal stays one, even while Claude runs in it (pqmux.kind)
   const kind = shared("pqmux.kind") || {};
-  const ps = keepOrder(`tab:${tabId}`, allPanes().filter((p) => p.tab === tabId && p.terminal), (p) => p.pane);
+  const hidden = starters();
+  const ps = keepOrder(`tab:${tabId}`, allPanes().filter((p) => p.tab === tabId && p.terminal && !hidden.has(p.pane)), (p) => p.pane);
   const isAgent = (p) => kind[p.pane] !== "terminal" && (byPane.has(p.pane) || byTerm.has(p.terminal) || starting.has(p.pane)
     || Boolean(p.program?.agent) || (p.app || "").startsWith("claude"));
   const agentsL = ps.filter(isAgent), shellsL = ps.filter((p) => !isAgent(p));
@@ -1013,6 +1020,14 @@ function goTab(sp, tb, view, ws) {
   }
   viaPanel();
 }
+// To a workstream's tab before something starts in it. Same rule: from another tab a panel takes focus
+// first. Refused, the switch left the other project's agent on screen until the new one was up.
+const startCard = (kind) => selectChild(kind === "terminal" ? "noterm" : "noagent");
+function toTab(space, tab, kind, stay = false) {
+  if (tab.id !== shownTab()?.id && !stay) startCard(kind);
+  run("space.select", { id: space.id });
+  run("tab.select", { id: tab.id });
+}
 // For a switch that also changes the tab: only say which view is wanted. Choosing the stack child
 // now would judge the old tab ("no agent here") and flash an empty panel; syncView (0.1 s) picks
 // the child for the new tab.
@@ -1042,7 +1057,10 @@ function clickedAgent() {
 function refocus() {
   const f = shared("pqmux.focusing");
   if (!f || f.landed || Date.now() - f.at > 20000) return;
-  if (!agents().some((a) => a.address === f.addr)) return;
+  const a = agents().find((x) => x.address === f.addr);
+  if (!a) return;
+  // the person went to another tab while it started: focusing it would pull them back
+  if (Date.now() - f.at > 1500 && a.tab !== shownTab()?.id) { setShared("pqmux.focusing", null); return; }
   setShared("pqmux.focusing", { addr: f.addr, at: Date.now(), landed: true });
   if (focused()?.agent !== f.addr) run("agent.focus", { terminal: f.addr });
 }
@@ -1200,11 +1218,16 @@ function agentFor(tabId, tp) {
   return has(fa) ? fa : tp.agents[0]?.terminal || null;
 }
 function pickAgent(tabId, addr) {
+  markAgent(tabId, addr);
+  showAgent(tabId, addr);
+}
+// the picked agent of its tab, without showing it yet (it is still starting)
+function markAgent(tabId, addr) {
   setIn("pqmux.agentsel", tabId, addr);
   setScope(tabId, false);   // the terminals column follows: this agent's terminals
   setShared("pqmux.view", "agent");
   remember("agent");
-  showAgent(tabId, addr);
+  setShared("pqmux.focusing", { addr, at: Date.now() });
 }
 // a shell of the shown tab in the side column, focused (the drawer's own: focus it there)
 function showShell(tabId, addr) {
@@ -1331,18 +1354,23 @@ function inFolder(folder, argv) {
 // extra: {session, setup} for the expectation; folder: where it starts, when not the tab's own
 function splitIn(tabId, kind, argv, { folder, ...extra } = {}) {
   const ps = tabPanes(tabId).all;
-  const at = splitTarget(ps);
+  const at = splitTarget(ps.length ? ps : allPanes().filter((p) => p.tab === tabId && p.terminal));   // only its starter shell so far
   expect({ kind, tab: tabId, known: ps.map((p) => p.pane), ...(at ? { depth: at.depth + 1 } : {}), ...extra });
   if (at) setIn("pqmux.depth", at.pane, at.depth + 1);
   run("pane.split", { direction: "down", pane: at?.pane, ...(argv ? { argv: inFolder(folder || tabFolder(tabId), argv) } : {}) });
 }
-// a pane in a new tab of the space, or in a new space (named after the root) when there is none
+// a pane in a new tab of the space, or in a new space (named after the root) when there is none.
+// Herdr runs a new tab's argv through an interactive login shell, so anything ~/.zshrc asks ("[oh-my-zsh]
+// Would you like to update?") holds it up and Claude never starts. pane.split runs argv itself: the
+// tab opens with a plain shell (the starter, hidden from the lists), showExpected splits argv in
+// beside it and closes the starter once that is up.
 function startTab(kind, { root, space, name, folder, argv, ...extra }) {
   const ps = panes();
-  expect({ kind, tab: null, name, known: ps.map((p) => p.pane), knownTabs: [...new Set(ps.map((p) => p.tab))], ...extra });
-  const a = argv ? { argv } : {};
-  if (space) { run("space.select", { id: space.id }); run("tab.new", { name, space: space.id, folder, ...a }); }
-  else run("space.new", { name: base(root), folder, tab: name, ...a });
+  expect({ kind, tab: null, name, root, known: ps.map((p) => p.pane), knownTabs: [...new Set(ps.map((p) => p.tab))],
+    ...(argv ? { start: inFolder(folder, argv) } : {}), ...extra });
+  if (!extra.stay) startCard(kind);   // not the last shown agent in the new tab
+  if (space) { run("space.select", { id: space.id }); run("tab.new", { name, space: space.id, folder }); }
+  else run("space.new", { name: base(root), folder, tab: name });
 }
 // a folder is the workstream's: inside it, and not in a worktree nested in it (main holds .worktrees/x)
 function inWs(cwd, ws) {
@@ -1389,8 +1417,7 @@ function launchIn(ws, kind, cmd, prompt, setup, name, stay = false, more = {}) {
   if (!stay) setShared("pqmux.view", kind);
   const extra = { ...(stay ? { stay } : {}), ...(setup ? { setup: { ws, cmd: setup } } : {}), ...(proc ? { proc } : {}), ...more };
   if (tab) {
-    run("space.select", { id: space.id });
-    run("tab.select", { id: tab.id });
+    toTab(space, tab, kind, stay);
     splitIn(tab.id, kind, argv, { folder: ws.path, ...extra });
   } else startTab(kind, { root: ws.root, space, name: ws.name, folder: ws.path, argv, ...extra });
 }
@@ -2155,6 +2182,7 @@ function terminalItems(addr, paneId, inside) {
   const info = sessionsNow()[addr];
   const cwd = sessionCwd(info, mp, knownRoots());
   const siblings = mp ? tabPanes(mp.tab).all.length : 0;
+  const sel = inside ? selectedPath(addr) : null;   // before the menu closes
   const what = ag ? "agent" : "terminal";
   const tp = mp ? tabPanes(mp.tab) : null;
   const own = (() => {   // a terminal and its agent
@@ -2197,6 +2225,7 @@ function terminalItems(addr, paneId, inside) {
       ...(ag && info?.id ? [
         { label: "Copy session id", icon: "clock", run: () => copyText(info.id) },
         { label: "Open log", icon: "file-text", run: () => openLog(cwd || home(), info.id) },
+        ...(mp && tp.agents.some((p) => p.pane === mp.pane) ? [{ label: "Restart with sandbox access…", icon: "panel-right", run: () => askGrant(addr, mp.pane, sel) }] : []),
       ] : []),
       ...(inside ? [{ label: "Send right-clicks to the program", icon: "monitor", run: () => run("terminal.right_click", { terminal: addr, to: "program" }) }] : []),
     ],
@@ -2211,6 +2240,33 @@ function terminalItems(addr, paneId, inside) {
     ...groups.flatMap((g, i) => (i ? [{ sep: true }, ...g] : g)),
   ];
 }
+// ---------------------------------------------------------------- one-time sandbox access
+// A sandbox can't be widened while it runs: the agent restarts in its place, same conversation, with the
+// path added for that run only (sclaude --allow-read / --allow-write). Nothing is saved: resumed later, it
+// has the usual sandbox again. The dialog itself starts it, not a command: an agent can run commands.
+const askGrant = (addr, pane, sel) => openOverlay({ mod: "pqmultiplexer", kind: "dialog", modal: true, props: { panel: "grant", addr, pane, sel }, width: 560, height: 420 });
+// the path selected in a terminal (one that wraps too), else null
+function selectedPath(addr) {
+  const sel = terminals().find((x) => x.address === addr)?.selection;
+  if (!sel) return null;
+  const [a, b] = [sel.start, sel.end].sort((x, y) => x.row - y.row || x.col - y.col);
+  const rows = b.row - a.row < 8 ? terminalRows(addr, a.row, b.row - a.row + 1)?.rows || [] : [];
+  // columns, not cells: a wide character is one cell over two columns
+  const text = rows.map((r, i) => {
+    let col = 0, out = "";
+    for (const c of r.cells) { if ((i || col >= a.col) && (i < rows.length - 1 || col <= b.col)) out += c.text || " "; col += c.wide ? 2 : 1; }
+    return out.trim();
+  }).join("").replace(/^['"`]|['"`.,:]+$/g, "");
+  return /^(~\/|\/)[^\n]*$/.test(text) ? text : null;
+}
+// waits until the old Claude let go of the conversation: two of them would both write to it
+const AFTER = 'p=$1; shift; i=0; while kill -0 "$p" 2>/dev/null; do i=$((i+1)); [ $i -gt 150 ] && { echo "The old agent is still running. Resume it from Ended sessions."; exec "${SHELL:-/bin/zsh}"; }; sleep 0.1; done; exec "$@"';
+function restartWith(p, id, info, flags) {
+  setShared("pqmux.closed", [...(shared("pqmux.closed") || []).slice(-30), p.terminal]);   // on purpose: no "ended" notice
+  splitIn(p.tab, "agent", ["/bin/sh", "-c", AFTER, "sh", String(info.pid), ...claudeArgv(), ...flags, "--resume", id],
+    { folder: info.cwd, session: id, replaces: [p.pane], heir: true });
+}
+
 // everything running in a project ends: say what, and ask
 function spacePanes(space) { return allPanes().filter((p) => p.terminal && space.tabs.some((x) => x.id === p.tab)); }
 function askCloseSpace(root, space) {
@@ -2227,8 +2283,8 @@ function projectItems(root) {
   return [
     { title: `Project · ${base(root)}` },
     { label: "Show", icon: "layers", run: () => selectProject(root) },
-    { label: "New agent in main", icon: "plus", run: () => { setShared("pqmux.project", root); launchIn(main, "agent"); } },
-    { label: "New terminal in main", icon: "terminal", run: () => { setShared("pqmux.project", root); launchIn(main, "terminal"); } },
+    { label: "New agent in main", icon: "plus", run: () => { setShared("pqmux.project", root); setShared("pqmux.ws", main); launchIn(main, "agent"); } },
+    { label: "New terminal in main", icon: "terminal", run: () => { setShared("pqmux.project", root); setShared("pqmux.ws", main); launchIn(main, "terminal"); } },
     { label: "Overview of main", icon: "file-text", run: () => openWsView(main, "overview") },
     { label: "Open in VS Code", icon: "file-text", run: () => openIn("Visual Studio Code", root) },
     { label: "Reveal in Finder", icon: "folder", run: () => openIn(null, root) },
@@ -2302,6 +2358,7 @@ const RENDER = {
   menu: (v, t) => v.renderMenu(t),
   newproject: (v, t) => v.renderNewProject(t),
   past: (v, t) => v.renderPast(t),
+  grant: (v, t) => v.renderGrant(t),
   confirm: (v, t) => v.renderConfirm(t),
   keys: (v, t) => v.renderKeys(t),
 };
@@ -2313,6 +2370,7 @@ export default class PqMultiplexer extends View {
     if (this.panel === "newproject") return this.initNewProject(cx);
     if (this.panel === "waiting") return this.initWaiting(cx);
     if (this.panel === "past") return this.initPast(cx);
+    if (this.panel === "grant") return this.initGrant(cx);
     if (this.panel === "overview" || this.panel === "review") {
       this.handle = cx.focus_handle();
       this.kScroll = ScrollHandle.new();   // the diff / the Overview's page
@@ -2809,8 +2867,7 @@ export default class PqMultiplexer extends View {
     const argv = [...claudeArgv(), "--resume", h.id];
     setShared("pqmux.view", "agent");
     if (tab && tabPanes(tab.id).all.length) {
-      run("space.select", { id: space.id });
-      run("tab.select", { id: tab.id });
+      toTab(space, tab, "agent");
       splitIn(tab.id, "agent", argv, { folder, session: h.id });
     } else startTab("agent", { root, space, name: ws?.name || (h.title || "resumed").slice(0, 24).trim(), folder, argv, session: h.id });
   }
@@ -2829,19 +2886,7 @@ export default class PqMultiplexer extends View {
   }
 
   // ---------------------------------------------------------------- actions
-  openFeature(root, f, feats) {
-    const space = spaceFor(root);
-    const tabs = tabsFor(space, f, feats);
-    if (tabs.length) {
-      run("space.select", { id: space.id });
-      run("tab.select", { id: tabs[0].id });
-    } else startTab("agent", { root, space, name: f.name, folder: f.path, argv: claudeArgv() });
-  }
-
-  addSession(root, f, feats) {
-    const space = spaceFor(root);
-    const tab = space && tabsFor(space, f, feats)[0];
-    if (!tab) return this.openFeature(root, f, feats);
+  addSession(root, f) {
     const ws = wsOf(root, f);
     setShared("pqmux.ws", ws);
     launchIn(ws, "agent");
@@ -3260,7 +3305,7 @@ export default class PqMultiplexer extends View {
             .tooltip([f.branch, f.dirty ? `±${f.dirty} uncommitted` : "", f.ahead ? `↑${f.ahead} ahead of ${f.base || "main"}` : "", f.behind ? `↓${f.behind} behind` : ""].filter(Boolean).join("\n")).child(git)))
           // on hover two small buttons take the place of the cache time and the key; the name stays
           .when(hov && !f.gone, (el) => el.child(h_flex().flex_none().gap(2)
-            .child(linkBtn(t, `cp-s-${id}`, "+", "New agent in this workstream", () => { this.picked(); this.addSession(root, f, feats); }, 15).w(24).px(0).justify_center())
+            .child(linkBtn(t, `cp-s-${id}`, "+", "New agent in this workstream", () => { this.picked(); this.addSession(root, f); }, 15).w(24).px(0).justify_center())
             .child(linkBtn(t, `cp-t-${id}`, "❯", "New detached terminal in this workstream (it belongs to no agent)", () => { this.picked(); newDetached(wsOf(root, f)); }).w(24).px(0).justify_center())))
           // (one that expired or is about to shows on its agent's row)
           .when(!hov && kind === "warm", (el) => el.child(div().id(`cp-wc-${id}`).flex_none().text_size(11.5).text_color(kindColor(t, kind))
@@ -3539,12 +3584,31 @@ export default class PqMultiplexer extends View {
     const pane = e.pane ? allPanes().find((p) => p.pane === e.pane)
       : (e.tab ? tabPanes(e.tab).all : allPanes().filter((p) => p.terminal && isExpectedTab(e, p.tab)))
         .find((p) => !e.known.includes(p.pane));
-    if (!pane) return false;
+    if (!pane) {
+      // it ended at once (Herdr says why in a toast): its tab's own shell takes over
+      if (e.pane) updateExpected(e, { shown: true, starter: null });
+      return false;
+    }
     const tab = e.tab || pane.tab;
+    this.started = this.started || new Set();   // once each, even if the expectation's update were lost
+    if (e.start) {   // the new tab's own shell: what was asked for starts beside it
+      if (this.started.has(e.id)) return false;
+      this.started.add(e.id);
+      updateExpected(e, { tab, starter: pane.pane, known: [...e.known, pane.pane], start: null, depth: 1 });
+      run("pane.split", { direction: "down", pane: pane.pane, argv: e.start });
+      return true;
+    }
     // its own terminal beside it (a new workstream's install command). The Set makes sure it runs
     // once even if the expectation's update were lost: a repeat would open a terminal every 0.1 s.
     this.ranSetup = this.ranSetup || new Set();
     const up = e.kind !== "agent" || agents().some((a) => a.pane === pane.pane);   // Claude is up
+    const here = shownTab()?.id === tab;
+    // the agent block shows the agent Herdr has focused, else the first of any project: ask for this
+    // one and keep the "Starting" card until Herdr has it (1 s at most)
+    this.upAt = this.upAt || {};
+    if (up && e.kind === "agent" && here && !this.upAt[e.id]) run("agent.focus", { terminal: pane.terminal });
+    if (up) this.upAt[e.id] = this.upAt[e.id] || Date.now();
+    const ready = up && (e.kind !== "agent" || !here || focused()?.agent === pane.terminal || Date.now() - this.upAt[e.id] > 1000);
     // not before: the split would leave the keyboard in a terminal while the person types to Claude
     const wait = Boolean(e.setup) && !up && Date.now() - e.at < 10000;
     if (e.setup && !wait && !this.ranSetup.has(e.id)) {
@@ -3557,7 +3621,9 @@ export default class PqMultiplexer extends View {
       run("pane.split", { direction: "down", pane: pane.pane, argv: inFolder(e.setup.ws.path, procArgv(e.setup.ws, e.setup.cmd, proc.id)) });
     }
     // lock the pane in: a later pane in the same tab (that setup terminal) is not it
-    updateExpected(e, { pane: pane.pane, tab, setup: wait ? e.setup : null, shown: up });
+    updateExpected(e, { pane: pane.pane, tab, setup: wait ? e.setup : null, shown: ready, here: e.here || here });
+    // the tab's own shell has done its part (10 s: also when Claude doesn't get to register)
+    if (e.starter && (ready || Date.now() - e.at > 10000) && allPanes().some((p) => p.pane === e.starter)) run("pane.close", { pane: e.starter });
     if (e.depth != null && (shared("pqmux.depth") || {})[pane.pane] == null) setIn("pqmux.depth", pane.pane, e.depth);
     const kind = e.kind === "agent" ? "agent" : "terminal";
     if ((shared("pqmux.kind") || {})[pane.pane] !== kind) setIn("pqmux.kind", pane.pane, kind);
@@ -3578,8 +3644,14 @@ export default class PqMultiplexer extends View {
       return false;
     }
     // picked at once, even before Claude registers: the strip marks it and the old agent isn't
-    // taken as the shown one meanwhile (clickedAgent holds it until it registers)
-    if (up || !e.pane) pickAgent(tab, pane.terminal);
+    // taken as the shown one meanwhile (clickedAgent holds it until it registers). Only marked: the
+    // agent block would show another project's agent until this one is up.
+    if (e.replaces) this.takePlace(e, tab, pane.pane);   // restarted with more sandbox access
+    if (!e.pane) markAgent(tab, pane.terminal);
+    // up: show it, unless the person went elsewhere meanwhile (another tab, agent or view)
+    const f = shared("pqmux.focusing");
+    const left = e.here && (!here || (f && f.addr !== pane.terminal) || !["agent", "terminal"].includes(wantedView()));
+    if (ready && !left) pickAgent(tab, pane.terminal);
     return true;
   }
 
@@ -3590,6 +3662,13 @@ export default class PqMultiplexer extends View {
     this.replaced.add(e.id);
     const all = shared("pqmux.order") || {}, k = `tab:${tab}`, cur = all[k] || [], i = cur.findIndex((x) => e.replaces.includes(x));
     if (i >= 0) { const o = cur.filter((x) => x !== pane); o.splice(o.indexOf(cur[i]), 0, pane); setShared("pqmux.order", { ...all, [k]: o }); }
+    if (e.heir) {   // the agent restarted: its terminals, its pinned one and its name stay with it
+      const [old] = e.replaces, own = shared("pqmux.owner") || {}, dr = shared("pqmux.drawer") || {};
+      if (Object.values(own).includes(old)) setShared("pqmux.owner", Object.fromEntries(Object.entries(own).map(([k, v]) => [k, v === old ? pane : v])));
+      if (dr[old]) setShared("pqmux.drawer", { ...Object.fromEntries(Object.entries(dr).filter(([k]) => k !== old)), [pane]: dr[old] });
+      const name = allPanes().find((p) => p.pane === old)?.name;
+      if (name) run("pane.rename", { pane, name });
+    }
     for (const x of e.replaces) if (allPanes().some((p) => p.pane === x)) run("pane.close", { pane: x });
   }
 
@@ -3696,6 +3775,80 @@ export default class PqMultiplexer extends View {
         .child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked).child(np.error || ""))
         .child(btn("np-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
         .child(btn("np-create", np.busy ? "Creating…" : "Create project", true, (_e, cx) => this.createProject(cx))));
+  }
+
+  // ------------------------------------------------------------- one-time sandbox access
+  initGrant(cx) {
+    const { addr, sel } = props();
+    this.gr = { write: false, info: null, check: null, error: null };
+    this.grId = sessionsNow()[addr]?.id;   // the conversation the person asked about
+    this.grPath = InputState.new({ value: sel || "", placeholder: "~/folder or ~/folder/file" });
+    this.grPath.on("change", (_e, cx) => this.checkGrant(cx));
+    this.grPath.on("submit", (_e, cx) => this.doGrant(cx));
+    this.grPath.focus();
+    cx.spawn(async (cx) => {
+      await detectTools();
+      const i = this.grId ? await call("grant-info", addr, this.grId) : null;
+      this.gr.info = i || { error: "Could not read this agent's session." };
+      if (sel) this.checkGrant(cx);
+      cx.notify();
+    });
+  }
+  // what the typed path opens; only the answer for the text as it is now counts
+  checkGrant(cx) {
+    const text = this.grPath.value().trim();
+    this.gr.check = null; this.gr.error = null;
+    cx.notify();
+    if (!text) return;
+    cx.spawn(async (cx) => {
+      const c = await call("grant-check", text);
+      if (this.grPath.value().trim() !== text) return;
+      this.gr.check = c || { error: "Could not check that path." };
+      cx.notify();
+    });
+  }
+  doGrant(cx) {
+    const { addr, pane } = props(), g = this.gr, c = g.check;
+    if (!g.info || g.info.error || !c?.path || g.done) return;
+    const p = panes().find((x) => x.pane === pane && x.terminal === addr);
+    if (!p || sessionsNow()[addr]?.id !== this.grId) { g.error = "This agent has changed meanwhile. Open the menu again."; cx.notify(); return; }
+    g.done = true;
+    restartWith(p, this.grId, g.info, [...g.info.flags, g.write ? "--allow-write" : "--allow-read", c.path]);
+    closeOverlay(props().overlay);
+  }
+  renderGrant(t) {
+    const g = this.gr, i = g.info, c = g.check, { addr } = props();
+    const close = () => closeOverlay(props().overlay);
+    const x = liveSessions().find((l) => l.a.address === addr);
+    const busy = x?.status === "working" || x?.status === "shell";
+    const had = (i?.flags || []).flatMap((f, n, all) => (/^--allow-(read|write)$/.test(f) ? [`${tilde(all[n + 1])}${f === "--allow-write" ? " (read and write)" : ""}`] : []));
+    const ok = Boolean(i && !i.error && c?.path);
+    const label = (s) => div().pt(6).text_size(11.5).text_color(t.dim).child(s);
+    const pick = (id, text, on, fn) => h_flex().id(id).h(26).px(10).flex_none().items_center().rounded(7).cursor_pointer().border_1()
+      .border_color(on ? t.accent : t.border).text_size(12).text_color(on ? t.foreground : t.muted).hover((s) => s.bg(t.hover))
+      .on_click((_e, cx) => { fn(cx); cx.notify(); }).child(text);
+    const blocked = i?.blocked || [];
+    const says = c?.error || (c?.path ? `Opens ${c.dir ? "the folder and everything in it" : "this file"}: ${tilde(c.path)}` : "");
+    return v_flex().size_full().bg(t.popover).p(20).gap(8).text_size(12.5).text_color(t.foreground)
+      .on_key_down((e) => { if (e.key === "escape") close(); })
+      .child(div().flex_none().text_size(15).font_semibold().child("Restart with sandbox access"))
+      .child(div().flex_none().text_color(t.muted).child("The agent restarts here with the same conversation. The access ends when it does."))
+      .child(v_flex().id("gr-body").flex_1().min_h(0).gap(6).overflow_y_scrollbar()
+        .when(blocked.length > 0, (el) => el.child(label("Blocked lately"))
+          .child(h_flex().gap(6).flex_wrap().children(blocked.map((b, n) => pick(`gr-b-${n}`, tilde(b), c?.path === b, (cx) => { this.grPath.set_value(b); this.checkGrant(cx); })))))
+        .child(label("File or folder"))
+        .child(Input.new(this.grPath).h(30).flex_none().px(8).rounded(7).border_1().border_color(c?.error ? t.blocked : t.border).bg(t.background).text_size(12.5).text_color(t.foreground))
+        .when(Boolean(says), (el) => el.child(div().text_size(12).text_color(c?.error ? t.blocked : t.muted).child(says)))
+        .when(Boolean(c?.note), (el) => el.child(div().text_size(12).text_color(t.blocked).child(c.note)))
+        .child(h_flex().pt(4).gap(6)
+          .child(pick("gr-r", "Read only", !g.write, () => { g.write = false; }))
+          .child(pick("gr-w", "Read and write", g.write, () => { g.write = true; })))
+        .when(had.length > 0, (el) => el.child(label(`Keeps from this run: ${had.join(", ")}`)))
+        .when(busy, (el) => el.child(div().pt(4).text_size(12).text_color(t.blocked).child("It is still working: this stops its current turn."))))
+      .child(h_flex().flex_none().gap(8).items_center().justify_end()
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked).child(g.error || i?.error || ""))
+        .child(textBtn(t, "gr-no", "Cancel", false, close, { h: 30, px: 14, tip: "Esc" }))
+        .child(textBtn(t, "gr-yes", "Restart with access", true, (_e, cx) => this.doGrant(cx), { h: 30, px: 14, dim: !ok })));
   }
 
   // ------------------------------------------------------------- an ended conversation
@@ -4158,7 +4311,7 @@ export default class PqMultiplexer extends View {
     return v_flex().size_full().items_center().justify_center().gap(10)
       .child(div().text_size(13).text_color(t.muted).child(root ? `Nothing open in ${base(root)}` : "Pick a project"))
       .when(Boolean(root), (el) => el.child(h_flex().gap(8)
-        .child(textBtn(t, "cp-ep-agent", "New agent in main", true, () => startTab("agent", { root, name: "main", folder: root, argv: claudeArgv() })))
+        .child(textBtn(t, "cp-ep-agent", "New agent in main", true, () => { setShared("pqmux.view", "agent"); startTab("agent", { root, name: "main", folder: root, argv: claudeArgv() }); }))
         .child(textBtn(t, "cp-ep-term", "New terminal", false, () => { setShared("pqmux.view", "terminal"); startTab("terminal", { root, name: "main", folder: root }); }))))
       .child(div().text_size(11.5).text_color(t.dim).child("or pick a workstream in the middle"));
   }
@@ -4271,7 +4424,7 @@ export default class PqMultiplexer extends View {
   renderEmpty(t, kind) {
     if (noProjects()) return this.renderNoProjects(t);
     const agent = kind === "agent";
-    if (agent && startingAgent(shownTab()?.id)) {
+    if (agent && (startingAgent(shownTab()?.id) || expected().some((e) => e.kind === "agent" && !e.tab && !e.shown))) {
       return v_flex().size_full().items_center().justify_center().gap(10)
         .child(div().text_size(13).text_color(t.muted).child("Starting the agent…"));
     }

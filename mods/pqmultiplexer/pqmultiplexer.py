@@ -12,6 +12,9 @@
   pqmultiplexer.py review <path> <base>          files changed since the fork from <base> (+ uncommitted)
   pqmultiplexer.py review-diff <path> <base> <file>  that file's diff
   pqmultiplexer.py prs <root>               pull requests by branch + default-branch CI (gh)
+  pqmultiplexer.py grant-info <terminal> <session id>  how a sandboxed agent was started, and the paths its
+                                                sandbox blocked lately (to restart it with access)
+  pqmultiplexer.py grant-check <path>       the path as a sandbox grant would open it, or why not
   pqmultiplexer.py ports <pid>...           TCP ports listened on by each process or its descendants
 
 Workstream notes (task, start commit) live in <repo>/.git/pqmux/workstreams.json.
@@ -1259,6 +1262,106 @@ def ports(pids):
     out({p: sorted(v) for p, v in res.items()})
 
 
+# ------------------------------------------------------- one-time sandbox access
+SCLAUDE = Path(HOME) / ".local/bin/sclaude"
+GRANTS = ("--allow-read", "--allow-write")   # sclaude flags that take a path
+SECRETS = [os.path.join(HOME, x) for x in (".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".config/gh", "Library/Keychains",
+                                           "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox")]
+BLOCKED = [re.compile(x) for x in (
+    r"covered by \S+ rule: (/[^\n\"]+)",
+    r"(?:EPERM|EACCES)[^\n']*'(/[^'\n]+)'",
+    r"['\"]?(/[^\s:'\"]+)['\"]?: Operation not permitted")]
+
+
+def sclaude_flags(argv):
+    """the sandbox flags sclaude was started with; None: not started through it"""
+    at = next((i for i, x in enumerate(argv) if os.path.basename(x) == "sclaude"), None)
+    if at is None:
+        return None
+    flags, rest = [], argv[at + 1:]
+    while rest:
+        if rest[0] in GRANTS and len(rest) > 1:
+            flags += rest[:2]
+            rest = rest[2:]
+        elif rest[0] in ("--strict-net", "--allow-env", "--no-push"):
+            flags.append(rest.pop(0))
+        else:
+            break
+    return flags
+
+
+def blocked_paths(sid, most=4):
+    """paths in the newest tool results that say the sandbox refused them, newest first"""
+    files = glob.glob(str(CLAUDE / "projects" / "*" / f"{sid}.jsonl"))
+    if not files:
+        return []
+    with open(files[0], "rb") as f:
+        f.seek(max(0, os.path.getsize(files[0]) - 2_000_000))
+        lines = f.read().split(b"\n")
+    found = []
+    for raw in reversed(lines):
+        if b"tool_result" not in raw:
+            continue
+        try:
+            c = (json.loads(raw).get("message") or {}).get("content")
+        except ValueError:
+            continue
+        for b in c if isinstance(c, list) else []:
+            if not isinstance(b, dict) or b.get("type") != "tool_result":
+                continue
+            t = b.get("content")
+            t = t if isinstance(t, str) else "\n".join(x.get("text") or "" for x in t or [] if isinstance(x, dict))
+            for rx in BLOCKED:
+                for x in rx.findall(t):
+                    x = x.strip().rstrip(".,)")
+                    if x not in found and os.path.lexists(x):
+                        found.append(x)
+        if len(found) >= most:
+            break
+    return found[:most]
+
+
+def grant_info(addr, sid):
+    r = run([HC, "get", addr, "--json"])
+    try:
+        info = json.loads(r.stdout) if r and r.returncode == 0 else {}
+    except ValueError:
+        info = {}
+    fg = info.get("foreground") or {}
+    flags = sclaude_flags(fg.get("argv") or [])
+    if flags is None:
+        flags = sclaude_flags(info.get("argv") or [])
+    if flags is None:
+        return {"error": "This agent does not run in the sclaude sandbox."}
+    try:
+        if not all(g in SCLAUDE.read_text() for g in GRANTS):
+            return {"error": "Your sclaude has no --allow-read / --allow-write yet. Update ~/.local/bin/sclaude first."}
+    except OSError:
+        return {"error": "~/.local/bin/sclaude is missing."}
+    H = history_module()
+    held = {d["sessionId"]: pid for pid, d in (H.pid_files() if H else {}).items()}
+    held.update({d["session"]: pid for pid, d in (H.hook_records() if H else {}).items()})
+    # the process holding the conversation: the new one must not open it before that is gone
+    return {"flags": flags, "blocked": blocked_paths(sid), "pid": held.get(sid) or fg.get("pid") or info.get("pid"),
+            "cwd": fg.get("cwd") or info.get("cwd")}
+
+
+def grant_check(path):
+    path = path.strip().strip("'\"")
+    full = os.path.expanduser(path)
+    if not os.path.isabs(full):
+        return {"error": "Give the full path, from / or ~/."}
+    real = os.path.realpath(full)   # what the sandbox opens: a link's target
+    if not os.path.exists(real):
+        return {"error": "Nothing there."}
+    if real == "/" or HOME == real or HOME.startswith(real + "/"):
+        return {"error": "Too much: that opens your whole home folder. Pick something inside it."}
+    note = ""
+    if any(real == x or real.startswith(x + "/") or x.startswith(real + "/") for x in SECRETS) or os.path.basename(real).startswith(".env"):
+        note = "Holds passwords or keys. The agent will be able to read them, and it has network access."
+    return {"path": real, "dir": os.path.isdir(real), "note": note}
+
+
 def main():
     a = sys.argv[1:]
     cmd = a[0] if a else ""
@@ -1276,6 +1379,10 @@ def main():
         out(activity(a[1]))
     elif cmd == "sessions":
         sessions()
+    elif cmd == "grant-info" and len(a) == 3:
+        out(grant_info(a[1], a[2]))
+    elif cmd == "grant-check" and len(a) == 2:
+        out(grant_check(a[1]))
     elif cmd == "ports" and len(a) >= 2:
         ports(a[1:])
     elif cmd == "prs" and len(a) == 2:
